@@ -2,8 +2,12 @@ import hashlib
 import json
 import os
 from datetime import datetime
+from pathlib import Path
 
 from flask import has_request_context, request
+
+
+_LOG_ROOT = Path(__file__).resolve().parent.parent / "logs"
 
 
 class Log:
@@ -113,29 +117,29 @@ class Log:
         resolved_prefix = Log._resolve_prefix(prefix)
         resolved_account = Log._resolve_code_account(code_account, token)
 
-        os.makedirs("logs", exist_ok=True)
-        return f"logs/{resolved_prefix}_{resolved_account}_{date}.log"
+        _LOG_ROOT.mkdir(parents=True, exist_ok=True)
+        return str(_LOG_ROOT / f"{resolved_prefix}_{resolved_account}_{date}.log")
 
     @staticmethod
     def _resolve_v3_order_log_path(code_account="", token: str = ""):
         date = datetime.now().strftime("%d-%m-%Y")
         resolved_account = Log._resolve_code_account(code_account, token) or "GENERAL"
 
-        log_dir = os.path.join("logs", "V3")
-        os.makedirs(log_dir, exist_ok=True)
-        return os.path.join(log_dir, f"LOG_{resolved_account}_{date}.log")
+        log_dir = _LOG_ROOT / "V3"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return str(log_dir / f"LOG_{resolved_account}_{date}.log")
 
     @staticmethod
     def _resolve_state_path():
-        os.makedirs("logs", exist_ok=True)
-        return os.path.join("logs", "_log_state.json")
+        _LOG_ROOT.mkdir(parents=True, exist_ok=True)
+        return str(_LOG_ROOT / "_log_state.json")
 
     @staticmethod
     def _resolve_login_web_path():
         date = datetime.now().strftime("%d-%m-%Y")
-        log_dir = os.path.join("logs", "login_web")
-        os.makedirs(log_dir, exist_ok=True)
-        return os.path.join(log_dir, f"login_web_{date}.log")
+        log_dir = _LOG_ROOT / "login_web"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return str(log_dir / f"login_web_{date}.log")
 
     @staticmethod
     def _write(prefix: str, data, code_account="", type="WARNING", token: str = ""):

@@ -146,7 +146,16 @@ class MasterView(FlaskView):
         session = get_info_session(self.token_global)
         # print(session[0].get('dbserver'))
         if session:
-            DataBase.update(session[0].get('dbserver', ''), session[0].get('dbname', ''))
+            update_ok, update_error = DataBase.update(session[0].get('dbserver', ''), session[0].get('dbname', ''))
+            if not update_ok:
+                self.log(
+                    (
+                        f"ERROR UPDATE_DATABASE ROUTE: {session[0].get('dbserver', '')}\n"
+                        f"BASE: {session[0].get('dbname', '')}\n"
+                        f"DETALLE ERROR: {update_error}"
+                    ),
+                    "ERROR",
+                )
 
     def send_email(self):
         pass

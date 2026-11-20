@@ -92,12 +92,25 @@ def set_db(account: str, id: int, token: str):
                 update_database = True
 
         if update_database:
-            DataBase.update(
+            update_ok, update_error = DataBase.update(
                 db_info["dbserver"],
                 db_info["dbname"],
                 db_info["dbuser"],
                 db_info["dbpassword"],
             )
+            if not update_ok:
+                Log.create(
+                    (
+                        f"ERROR SET_DB UPDATE DATABASE: {datetime.now().strftime('%d-%m-%Y %H:%M:%S')}\n"
+                        f"CLIENTE: {account}\n"
+                        f"BASE: {db_info.get('dbname', '')}\n"
+                        f"SERVER: {db_info.get('dbserver', '')}\n"
+                        f"DETALLE ERROR: {update_error}"
+                    ),
+                    account,
+                    "ERROR",
+                    token=token,
+                )
             set_last_update_db(id)
         return True
     except Exception as e:

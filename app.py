@@ -66,6 +66,7 @@ from routes.v2.user_contact import UserContactView
 from routes.v2.utils import UtilsView
 from routes.v2.tables import TablesView
 from routes.v2.report import ReportView
+from routes.AGW.IA.V1.ia_bp import configure_ia_services, ia_v1_bp
 from routes.AGW.V1.router import agw_v1_bp
 
 from routes.v2.alfa.sharedb import AlfaShareDBView
@@ -118,7 +119,7 @@ else:
 NONCE_TTL_SECONDS = 600
 _IA_SEEN_NONCES: Dict[str, float] = {}
 _IA_CLIENTS: Optional[Dict[str, str]] = None
-_IA_OPENAI_CLIENT: Optional[OpenAI] = None
+_IA_OPENAI_CLIENTS: Dict[str, OpenAI] = {}
 
 
 def _cleanup_nonces(now: float) -> None:
@@ -130,6 +131,45 @@ def _cleanup_nonces(now: float) -> None:
 def _build_signature(secret: str, timestamp: str, nonce: str, body: str) -> str:
     msg = f"{timestamp}.{nonce}.{body}".encode("utf-8")
     return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _validate_ia_request(raw_body: str):
+    client_id = (request.headers.get('X-IA-Client-Id') or '').strip()
+    ts_raw = (request.headers.get('X-IA-Timestamp') or '').strip()
+    nonce = (request.headers.get('X-IA-Nonce') or '').strip()
+    sig = (request.headers.get('X-IA-Signature') or '').strip().lower()
+    if not client_id or not ts_raw or not nonce or not sig:
+        return jsonify({'ok': False, 'error': 'missing_auth_headers'}), 401
+
+    try:
+        ts = int(ts_raw)
+    except Exception:
+        return jsonify({'ok': False, 'error': 'bad_timestamp'}), 401
+
+    max_skew = int(os.getenv('IA_MAX_SKEW_SECONDS', '300') or '300')
+    if abs(int(time.time()) - ts) > max_skew:
+        return jsonify({'ok': False, 'error': 'timestamp_out_of_range'}), 401
+
+    try:
+        secret = _get_ia_clients().get(client_id)
+    except Exception as e:
+        return jsonify({'ok': False, 'error': f'ia_config_error: {e}'}), 500
+
+    if not secret:
+        return jsonify({'ok': False, 'error': 'unknown_client'}), 403
+
+    nonce_key = f'{client_id}:{nonce}'
+    now = time.time()
+    _cleanup_nonces(now)
+    if nonce_key in _IA_SEEN_NONCES:
+        return jsonify({'ok': False, 'error': 'replay_detected'}), 409
+
+    expected = _build_signature(secret, ts_raw, nonce, raw_body)
+    if not hmac.compare_digest(expected, sig):
+        return jsonify({'ok': False, 'error': 'invalid_signature'}), 403
+
+    _IA_SEEN_NONCES[nonce_key] = now
+    return None
 
 
 def _extract_output_text(resp: Any) -> str:
@@ -178,17 +218,34 @@ def _get_ia_clients() -> Dict[str, str]:
     return _IA_CLIENTS
 
 
-def _get_ia_openai_client() -> OpenAI:
-    global _IA_OPENAI_CLIENT
-    if _IA_OPENAI_CLIENT is None:
-        api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-        if not api_key:
-            raise RuntimeError("Falta OPENAI_API_KEY")
-        _IA_OPENAI_CLIENT = OpenAI(api_key=api_key)
-    return _IA_OPENAI_CLIENT
+def _get_ia_openai_client(api_key: str) -> OpenAI:
+    api_key = str(api_key or "").strip()
+    if not api_key:
+        raise RuntimeError("Falta OPENAI_API_KEY")
+
+    client = _IA_OPENAI_CLIENTS.get(api_key)
+    if client is None:
+        client = OpenAI(api_key=api_key)
+        _IA_OPENAI_CLIENTS[api_key] = client
+    return client
 
 
 def _sql_conn_str() -> str:
+    central_server = (os.getenv("DB_SERVER") or "").strip()
+    central_db = (os.getenv("DB_NAME") or "").strip()
+    central_user = (os.getenv("DB_USER") or "").strip()
+    central_password = (os.getenv("DB_PASS") or "").strip()
+    central_driver_version = (os.getenv("DB_VERSION") or "").strip()
+    if all([central_server, central_db, central_user, central_password, central_driver_version]):
+        return (
+            f"DRIVER={{SQL Server Native Client {central_driver_version}}};"
+            f"SERVER={central_server};"
+            f"DATABASE={central_db};"
+            f"UID={central_user};"
+            f"PWD={central_password};"
+            "TrustServerCertificate=yes;"
+        )
+
     user = (os.getenv("SQL_USER") or "").strip()
     pwd = (os.getenv("SQL_PASSWORD") or "").strip()
     server = (os.getenv("SQL_SERVER") or "").strip()
@@ -204,6 +261,43 @@ def _sql_conn_str() -> str:
         f"PWD={pwd};"
         "TrustServerCertificate=yes;"
     )
+
+
+def _get_ia_api_key(idcliente_raw: Any, licencia_principal_raw: Any) -> str:
+    idcliente = str(idcliente_raw or "").strip()
+    licencia_principal = str(licencia_principal_raw or "").strip()
+    if not idcliente:
+        raise ValueError("idcliente_required")
+    if not licencia_principal:
+        raise ValueError("licenciaprincipal_required")
+
+    conn_str = _sql_conn_str()
+    if not conn_str:
+        raise RuntimeError("faltan variables SQL_*")
+
+    try:
+        import pyodbc  # type: ignore
+    except Exception as e:
+        raise RuntimeError("falta pyodbc") from e
+
+    sql = """
+        SELECT TOP 1 KeyIa
+        FROM dbo.clientes
+        WHERE LTRIM(RTRIM(CONVERT(nvarchar(50), idcliente))) = LTRIM(RTRIM(?))
+          AND LTRIM(RTRIM(licenciaprincipal)) = LTRIM(RTRIM(?))
+    """
+    try:
+        with pyodbc.connect(conn_str, timeout=5) as conn:
+            cursor = conn.cursor()
+            cursor.execute(sql, (idcliente, licencia_principal))
+            row = cursor.fetchone()
+    except Exception as e:
+        raise RuntimeError(f"cliente_lookup_error: {e}") from e
+
+    if not row:
+        raise ValueError("cliente_not_found")
+
+    return (str(row[0] or "").strip() or (os.getenv("OPENAI_API_KEY") or "").strip())
 
 
 def _save_audit(idcliente_raw: Any, opcion: str, archivo: str, ok: bool, err: str, duracion_ms: int) -> Optional[str]:
@@ -240,7 +334,7 @@ def _save_audit(idcliente_raw: Any, opcion: str, archivo: str, ok: bool, err: st
     last_err = ""
     for max_op, max_arch, max_err in len_profiles:
         op = (str(opcion or "").strip() or "FACTURAS")[:max_op]
-        ar = (str(archivo or "").strip())[:max_arch]
+        ar = (str(archivo or "").strip())[:max_arch] or None
         er = (str(err or "").strip())[:max_err]
         variants = [
             (variants_sql[0], (idcliente, op, ar, 1 if ok else 0, er, int(duracion_ms))),
@@ -293,6 +387,16 @@ def _append_audit_fallback(
         return
 
 
+configure_ia_services(
+    validate_ia_request=_validate_ia_request,
+    get_ia_api_key=_get_ia_api_key,
+    get_ia_openai_client=_get_ia_openai_client,
+    extract_output_text=_extract_output_text,
+    save_audit=_save_audit,
+    append_audit_fallback=_append_audit_fallback,
+)
+
+
 app.config.from_object(AppConfig)
 
 
@@ -304,7 +408,7 @@ api_cors_config = {
     "allow_headers": ["Authorization", "Content-Type", "X-API-Key", "API_KEY"]
 }
 
-CORS(app, resources={"/api/*": api_cors_config, "/AGW/*": api_cors_config},
+CORS(app, resources={"/api/*": api_cors_config, "/AGW/*": api_cors_config, "/ia/*": api_cors_config},
      supports_credentials=True)
 
 
@@ -320,6 +424,7 @@ apiv2_bp = Blueprint('apiv2_bp', __name__,
 apiv2_bp.register_blueprint(admin)
 app.register_blueprint(apiv2_bp, url_prefix=f'{API_PREFIX}')
 app.register_blueprint(agw_v1_bp, url_prefix='/AGW/V1')
+app.register_blueprint(ia_v1_bp, url_prefix='/ia/v1')
 
 # Endpoints generales
 AuthView.register(app, route_base=f'{API_PREFIX}')
@@ -417,151 +522,6 @@ ViewTransmisionCodigosZonas.register(app, route_base=f'{API_PREFIX_V3}/transmisi
 # ViewAuth.register(app, route_base=f'{API_PREFIX_V3}/auth')
 # ViewSession.register(app, route_base=f'{API_PREFIX_V3}/session')
 # TODO agregar logs en todos los puntos de la api
-
-@app.route('/v1/process', methods=['POST', 'OPTIONS'])
-def ia_process_proxy():
-    if request.method == 'OPTIONS':
-        return ('', 204)
-
-    raw_body_bytes = request.get_data() or b''
-    raw_body = raw_body_bytes.decode('utf-8', errors='replace')
-
-    client_id = (request.headers.get('X-IA-Client-Id') or '').strip()
-    ts_raw = (request.headers.get('X-IA-Timestamp') or '').strip()
-    nonce = (request.headers.get('X-IA-Nonce') or '').strip()
-    sig = (request.headers.get('X-IA-Signature') or '').strip().lower()
-    if not client_id or not ts_raw or not nonce or not sig:
-        return jsonify({'ok': False, 'error': 'missing_auth_headers'}), 401
-
-    try:
-        ts = int(ts_raw)
-    except Exception:
-        return jsonify({'ok': False, 'error': 'bad_timestamp'}), 401
-
-    max_skew = int(os.getenv('IA_MAX_SKEW_SECONDS', '300') or '300')
-    now_i = int(time.time())
-    if abs(now_i - ts) > max_skew:
-        return jsonify({'ok': False, 'error': 'timestamp_out_of_range'}), 401
-
-    try:
-        clients = _get_ia_clients()
-    except Exception as e:
-        return jsonify({'ok': False, 'error': f'ia_config_error: {e}'}), 500
-
-    secret = clients.get(client_id)
-    if not secret:
-        return jsonify({'ok': False, 'error': 'unknown_client'}), 403
-
-    nonce_key = f'{client_id}:{nonce}'
-    now_f = time.time()
-    _cleanup_nonces(now_f)
-    if nonce_key in _IA_SEEN_NONCES:
-        return jsonify({'ok': False, 'error': 'replay_detected'}), 409
-
-    expected = _build_signature(secret, ts_raw, nonce, raw_body)
-    if not hmac.compare_digest(expected, sig):
-        return jsonify({'ok': False, 'error': 'invalid_signature'}), 403
-    _IA_SEEN_NONCES[nonce_key] = now_f
-
-    try:
-        payload = json.loads(raw_body)
-    except Exception:
-        return jsonify({'ok': False, 'error': 'invalid_json_body'}), 400
-
-    model = str(payload.get('model') or '').strip()
-    max_output_tokens = int(payload.get('max_output_tokens') or 4000)
-    input_payload = payload.get('input')
-    text_payload = payload.get('text')
-
-    metadata = payload.get('metadata') if isinstance(payload.get('metadata'), dict) else {}
-    idcliente = payload.get('idcliente') if payload.get('idcliente') is not None else metadata.get('idcliente')
-    opcion = (str(payload.get('opcion') or payload.get('task') or metadata.get('opcion') or metadata.get('task') or 'FACTURAS').strip() or 'FACTURAS').upper()
-    archivo = str(
-        payload.get('archivo_nombre')
-        or payload.get('source_filename')
-        or payload.get('filename')
-        or payload.get('archivoNombre')
-        or payload.get('file_name')
-        or payload.get('archivo')
-        or metadata.get('archivo_nombre')
-        or metadata.get('source_filename')
-        or metadata.get('filename')
-        or metadata.get('archivoNombre')
-        or metadata.get('file_name')
-        or metadata.get('archivo')
-        or request.headers.get('X-IA-Archivo-Nombre')
-        or request.headers.get('X-IA-Source-Filename')
-        or request.headers.get('X-IA-Filename')
-        or request.headers.get('X-IA-File-Name')
-        or ''
-    ).strip()
-
-    if not model:
-        return jsonify({'ok': False, 'error': 'model_required'}), 400
-    if not isinstance(input_payload, list):
-        return jsonify({'ok': False, 'error': 'input_required'}), 400
-
-    t0 = time.time()
-    try:
-        client = _get_ia_openai_client()
-        req: Dict[str, Any] = {
-            'model': model,
-            'max_output_tokens': max_output_tokens,
-            'input': input_payload,
-        }
-        if text_payload is not None:
-            req['text'] = text_payload
-
-        resp = client.responses.create(**req)
-        output_text = _extract_output_text(resp)
-    except Exception as e:
-        dur_ms = max(0, int((time.time() - t0) * 1000))
-        sql_err = _save_audit(idcliente, opcion, archivo, False, str(e), dur_ms)
-        if sql_err:
-            print(f'[AUDIT] {sql_err}')
-        _append_audit_fallback(
-            idcliente=idcliente,
-            opcion=opcion,
-            archivo=archivo,
-            ok=False,
-            error=str(e),
-            duracion_ms=dur_ms,
-            sql_error=sql_err or '',
-        )
-        return jsonify({'ok': False, 'error': f'openai_error: {e}'}), 500
-
-    if not output_text:
-        dur_ms = max(0, int((time.time() - t0) * 1000))
-        sql_err = _save_audit(idcliente, opcion, archivo, False, 'empty_model_response', dur_ms)
-        if sql_err:
-            print(f'[AUDIT] {sql_err}')
-        _append_audit_fallback(
-            idcliente=idcliente,
-            opcion=opcion,
-            archivo=archivo,
-            ok=False,
-            error='empty_model_response',
-            duracion_ms=dur_ms,
-            sql_error=sql_err or '',
-        )
-        return jsonify({'ok': False, 'error': 'empty_model_response'}), 502
-
-    dur_ms = max(0, int((time.time() - t0) * 1000))
-    sql_err = _save_audit(idcliente, opcion, archivo, True, '', dur_ms)
-    if sql_err:
-        print(f'[AUDIT] {sql_err}')
-    _append_audit_fallback(
-        idcliente=idcliente,
-        opcion=opcion,
-        archivo=archivo,
-        ok=True,
-        error='',
-        duracion_ms=dur_ms,
-        sql_error=sql_err or '',
-    )
-
-    return jsonify({'ok': True, 'model': model, 'output_text': output_text}), 200
-
 
 @app.route('/api/ping')
 def ping():
