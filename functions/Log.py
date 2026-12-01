@@ -3,7 +3,7 @@ import json
 import os
 from datetime import datetime
 
-from flask import has_request_context, request
+from flask import g, has_request_context, request
 
 
 class Log:
@@ -39,6 +39,10 @@ class Log:
     def _extract_request_account() -> str:
         if not has_request_context():
             return ""
+
+        alfago = g.get("alfago_session")
+        if alfago:
+            return Log._sanitize_file_part(alfago["idcliente"])
 
         authorization = request.headers.get("Authorization", "")
         if authorization.lower().startswith("bearer "):

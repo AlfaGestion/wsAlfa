@@ -1,3 +1,21 @@
+import os
+import sys
+
+
+def _ensure_writable_std_streams():
+    """Bajo IIS/wfastcgi no hay consola: print() tira 'bad file descriptor'.
+    Si stdout/stderr no son escribibles, se redirigen a devnull."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        try:
+            stream.write("")
+            stream.flush()
+        except Exception:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+
+
+_ensure_writable_std_streams()
+
 from flask import Blueprint, Flask, jsonify, request, Response
 
 from flask_cors import CORS
@@ -17,8 +35,9 @@ from werkzeug.exceptions import HTTPException
 
 from auth import validate_api_key
 from functions.Log import Log
+from functions.alfago_session import normalize_response
+from functions.responses import access_disabled
 
-from routes.v2.admin import admin
 
 from routes.v2.account import AccountView
 from routes.v2.auth import AuthView
@@ -294,6 +313,7 @@ def _append_audit_fallback(
 
 
 app.config.from_object(AppConfig)
+app.after_request(normalize_response)
 
 
 mail = Mail(app)
@@ -301,7 +321,8 @@ mail = Mail(app)
 api_cors_config = {
     "origins": "*",
     "methods": ["OPTIONS", "GET", "POST", "PUT", "DELETE"],
-    "allow_headers": ["Authorization", "Content-Type", "X-API-Key", "API_KEY"]
+    "allow_headers": ["Authorization", "Content-Type", "X-API-Key", "API_KEY",
+                      "X-Alfa-IdCliente", "X-Alfa-IdBase", "X-Alfa-Usuario"]
 }
 
 CORS(app, resources={"/api/*": api_cors_config, "/AGW/*": api_cors_config},
@@ -317,8 +338,18 @@ apiv2_bp = Blueprint('apiv2_bp', __name__,
                      template_folder='templates',
                      static_folder='static', static_url_path='assets')
 
-apiv2_bp.register_blueprint(admin)
 app.register_blueprint(apiv2_bp, url_prefix=f'{API_PREFIX}')
+
+
+# routes/v2/admin.py no valida quien llama: no se debe registrar sin autenticacion
+# ni publicar fuera de la red interna.
+@app.route(f'{API_PREFIX}/admin', defaults={'path': ''}, strict_slashes=False,
+           methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+@app.route(f'{API_PREFIX}/admin/<path:path>', methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+def admin_disabled(path: str):
+    return access_disabled()
+
+
 app.register_blueprint(agw_v1_bp, url_prefix='/AGW/V1')
 
 # Endpoints generales

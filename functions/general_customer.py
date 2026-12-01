@@ -1,3 +1,5 @@
+import re
+
 from flask import jsonify, abort, Response
 
 from configs.customer_connection import get_conn
@@ -7,6 +9,7 @@ from configs.connection_transport import get_conn_transport
 from functions.Log import Log
 from functions.auth import register_session
 from functions.jwt import write_token
+from functions.responses import error_response
 from functions.session import get_info_session, set_db
 from configs.query import config_query
 
@@ -829,6 +832,71 @@ def decode_id_account(id):
     return decryptedCode
 
 
+def decode_link_account(account, *ids) -> str:
+    """
+    Cuenta de un enlace de contrato o presupuesto. Responde 400 si la cuenta
+    o algun id no son validos. No prueba quien abre el enlace: no reemplaza un login
+    """
+    decoded = decode_id_account(str(account or ''))
+    if not re.fullmatch(r'[0-9A-Za-z]{1,13}', decoded) \
+            or not all(re.fullmatch(r'[0-9]{1,9}', str(value)) for value in ids):
+        abort(error_response(400, 'SOLICITUD_INVALIDA', 'El enlace no es válido.'))
+    return decoded
+
+
+def _sign_file(connection, kind: str, account: str, payload: dict, selection, budget=None) -> bool:
+    """
+    Registra la firma solo si el archivo, y el presupuesto si corresponde, son
+    de la cuenta del enlace. Se comprueba antes de grabar y sin usar rowcount,
+    que con triggers puede informar las filas del trigger.
+    kind es una condicion fija del codigo, nunca un dato recibido
+    """
+    try:
+        cursor = connection.cursor()
+        valid = cursor.execute(
+            "SELECT 1 FROM MA_CUENTAS_ARCHIVOS_RELACIONADOS WHERE ID = ? AND CUENTA = ? AND " + kind,
+            int(payload['id_file']), account).fetchone() is not None
+
+        if valid and budget:
+            valid = cursor.execute(
+                "SELECT 1 FROM V_MV_CPTE WHERE TC = 'PR' AND IDCOMPROBANTE = ? AND CUENTA = ?",
+                str(budget[1]), account).fetchone() is not None
+
+        if not valid:
+            connection.close()
+            return False
+
+        cursor.execute(
+            """
+            UPDATE MA_CUENTAS_ARCHIVOS_RELACIONADOS SET
+            FechaHoraConfirmacion = GETDATE(),
+            NombreFirmante = ?,
+            email = ?,
+            telefono = ?,
+            seleccion = ?,
+            comentarios = ?
+            WHERE ID = ? AND CUENTA = ? AND """ + kind,
+            str(payload['name']), str(payload['email']), str(payload['phone']), str(selection),
+            str(payload['comments']), int(payload['id_file']), account)
+
+        if budget:
+            approved, id_budget = budget
+            cursor.execute(
+                """
+                UPDATE V_MV_CPTE SET Finalizada = 1, Aprobado = ?
+                WHERE TC = 'PR' AND IDCOMPROBANTE = ? AND CUENTA = ?
+                """,
+                approved, str(id_budget), account)
+
+        connection.commit()
+        connection.close()
+        return True
+    except Exception as e:
+        # Al cerrar la conexion sin commit, SQL Server descarta los cambios.
+        Log.create(f"Error al firmar el archivo: {type(e).__name__}", account, "ERROR")
+        return False
+
+
 def get_last_contract_account(data: dict):
     """
     Retorna el último contrato de la cuenta
@@ -842,24 +910,24 @@ def get_last_contract_account(data: dict):
 
     if register_session(str_token, data):
         data["token"] = str_token
-        if set_db(data["alfaCustomerId"], data["databaseId"], str_token):
+        if set_db(data["alfaCustomerId"], data["databaseId"], str_token, check_owner=False):
 
             connection = get_conn(str_token)
 
-            sql = f"""
+            sql = """
             SELECT TOP 1 a.id as idfile,a.cuenta,a.ruta_archivo,a.periododesde,a.periodohasta,b.idcontacto,
             isnull(a.nombrefirmante,b.nombre_y_apellido) as nombre,isnull(a.email,isnull(b.email,'')) as email,isnull(a.telefono,isnull(b.Telefono,'')) as telefono,a.nombrefirmante,
             isnull(convert(NVARCHAR(18),a.fechahoraconfirmacion,103),'') + ' ' + isnull(convert(NVARCHAR(18),a.fechahoraconfirmacion,108),'') as fechaconfirmacion,
             a.fechahoraconfirmacion,isnull(a.seleccion,'') as seleccion
             FROM MA_CUENTAS_ARCHIVOS_RELACIONADOS a
             LEFT JOIN VT_MA_CUENTAS_CONTACTOS b ON a.CUENTA = b.cuenta
-            WHERE a.CUENTA='{account}' and b.idcontacto = {contact_id} and a.EsContrato=1 and a.RUTA_ARCHIVO<>''
+            WHERE a.CUENTA=? and b.idcontacto = ? and a.EsContrato=1 and a.RUTA_ARCHIVO<>''
             ORDER By a.id desc
             """
 
             # AND (a.FechaHoraConfirmacion is null or a.FechaHoraConfirmacion = '') ORDER By a.id desc
             try:
-                cursor = connection.cursor().execute(sql)
+                cursor = connection.cursor().execute(sql, account, int(contact_id))
 
                 for row in cursor.fetchall():
                     result.append({
@@ -888,37 +956,18 @@ def get_last_contract_account(data: dict):
 
 def update_contract(data: dict, payload: dict):
     """
-    Actualizo un contrato
+    Registra la firma de un contrato. Devuelve True si hubo un error
     """
     token = write_token(data)
     str_token = token.decode('UTF-8')
 
     if register_session(str_token, data):
         data["token"] = str_token
-        if set_db(data["alfaCustomerId"], data["databaseId"], str_token):
-
+        if set_db(data["alfaCustomerId"], data["databaseId"], str_token, check_owner=False):
             connection = get_conn(str_token)
-
-            sql = f"""
-            UPDATE MA_CUENTAS_ARCHIVOS_RELACIONADOS SET
-            FechaHoraConfirmacion = GETDATE(),
-            NombreFirmante = '{payload['name']}',
-            email = '{payload['email']}',
-            telefono = '{payload['phone']}',
-            seleccion = '{payload['selection']}',
-            comentarios = '{payload['comments']}'
-            WHERE ID = {payload['id_file']}
-            """
-            try:
-                cursor = connection.cursor().execute(sql)
-                connection.commit()
-                connection.close()
-                return False
-            except Exception as e:
-                print(f"Ocurrió un error al firmar el contrato: ", e)
-                return True, []
-    print("Ocurrió un error al intentar registrar la sesión: ", data)
-    return True, []
+            return not _sign_file(
+                connection, "EsContrato = 1", data["username"], payload, payload['selection'])
+    return True
 
 
 def get_last_budget_account(data: dict):
@@ -934,23 +983,23 @@ def get_last_budget_account(data: dict):
 
     if register_session(str_token, data):
         data["token"] = str_token
-        if set_db(data["alfaCustomerId"], data["databaseId"], str_token):
+        if set_db(data["alfaCustomerId"], data["databaseId"], str_token, check_owner=False):
 
             connection = get_conn(str_token)
 
-            sql = f"""
+            sql = """
             SELECT TOP 1 a.id as idfile,a.cuenta,a.ruta_archivo,a.periododesde,a.periodohasta,b.idcontacto,
             isnull(a.nombrefirmante,b.nombre_y_apellido) as nombre,isnull(a.email,isnull(b.email,'')) as email,isnull(a.telefono,isnull(b.Telefono,'')) as telefono,a.nombrefirmante,
             isnull(convert(NVARCHAR(18),a.fechahoraconfirmacion,103),'') + ' ' + isnull(convert(NVARCHAR(18),a.fechahoraconfirmacion,108),'') as fechaconfirmacion,
             a.fechahoraconfirmacion,isnull(a.seleccion,'') as seleccion,a.nropresupuesto
             FROM MA_CUENTAS_ARCHIVOS_RELACIONADOS a
             LEFT JOIN VT_MA_CUENTAS_CONTACTOS b ON a.CUENTA = b.cuenta
-            WHERE a.CUENTA='{account}' and b.idcontacto = {contact_id} and a.EsPresupuesto=1 and a.RUTA_ARCHIVO<>'' and a.nropresupuesto <>''
+            WHERE a.CUENTA=? and b.idcontacto = ? and a.EsPresupuesto=1 and a.RUTA_ARCHIVO<>'' and a.nropresupuesto <>''
             ORDER By a.id desc
             """
             # AND (a.FechaHoraConfirmacion is null or a.FechaHoraConfirmacion = '') ORDER By a.id desc
             try:
-                cursor = connection.cursor().execute(sql)
+                cursor = connection.cursor().execute(sql, account, int(contact_id))
 
                 for row in cursor.fetchall():
                     result.append({
@@ -980,42 +1029,21 @@ def get_last_budget_account(data: dict):
 
 def update_budget(data: dict, payload: dict):
     """
-    Actualizo un presupuesto
+    Registra la firma de un presupuesto. Devuelve True si hubo un error
     """
-
     token = write_token(data)
     str_token = token.decode('UTF-8')
 
     if register_session(str_token, data):
         data["token"] = str_token
-        if set_db(data["alfaCustomerId"], data["databaseId"], str_token):
-
+        if set_db(data["alfaCustomerId"], data["databaseId"], str_token, check_owner=False):
             connection = get_conn(str_token)
-
-            sql = f"""
-            UPDATE MA_CUENTAS_ARCHIVOS_RELACIONADOS SET
-            FechaHoraConfirmacion = GETDATE(),
-            NombreFirmante = '{payload['name']}',
-            email = '{payload['email']}',
-            telefono = '{payload['phone']}',
-            seleccion = '{"Aprobado" if payload['selection'] == "1" else "Desaprobado"}',
-            comentarios = '{payload['comments']}'
-            WHERE ID = {payload['id_file']}
-
-            UPDATE V_MV_CPTE SET Finalizada=1, Aprobado={1 if payload['selection'] == "1" else 0}
-            WHERE TC='PR' AND IDCOMPROBANTE='{payload['id_budget']}'
-            """
-
-            try:
-                cursor = connection.cursor().execute(sql)
-                connection.commit()
-                connection.close()
-                return False
-            except Exception as e:
-                print(f"Ocurrió un error al firmar el contrato: ", e)
-                return True, []
-    print("Ocurrió un error al intentar registrar la sesión: ", data)
-    return True, []
+            approved = payload['selection'] == "1"
+            return not _sign_file(
+                connection, "EsPresupuesto = 1", data["username"], payload,
+                "Aprobado" if approved else "Desaprobado",
+                budget=(1 if approved else 0, payload['id_budget']))
+    return True
 
 
 def complete_data_login(data: dict, username: str, account: str, superadmin: int, admin: int, account_type: str, token: str, dbname: str, company_name: str,  nombre: str, idlista: str, cf_account: str = '', hide_prices: int = 0,

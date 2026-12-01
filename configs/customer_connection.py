@@ -4,6 +4,14 @@ from rich import print
 from config import DB_VERSION
 from functions.Log import Log
 
+def connect_customer(session: dict):
+    """
+    Abre la conexion a la base de datos indicada en la sesion
+    """
+    return pyodbc.connect('Driver={SQL Server Native Client '+DB_VERSION+'};Server=' +
+                          session['dbserver']+';Database='+session['dbname']+';uid='+session['dbuser']+';pwd='+session['dbpassword']+';MARS_Connection=Yes')
+
+
 def get_conn(token: str):
     """
     Retorna la conexion a la base de datos de la sesión
@@ -18,8 +26,7 @@ def get_conn(token: str):
         print("Error al obtener conexión del cliente: ", e)
     #Log.create(session)
     try:
-        conn = pyodbc.connect('Driver={SQL Server Native Client '+DB_VERSION+'};Server=' +
-                              session['dbserver']+';Database='+session['dbname']+';uid='+session['dbuser']+';pwd='+session['dbpassword']+';MARS_Connection=Yes')
+        conn = connect_customer(session)
     except Exception as e:
         print("Ocurrió un error al conectar al SQL Server del cliente : ", e)
         return ''

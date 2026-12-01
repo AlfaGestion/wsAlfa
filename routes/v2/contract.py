@@ -2,7 +2,7 @@ from datetime import datetime
 
 from flask import request
 from flask_classful import FlaskView, route
-from functions.general_customer import (decode_id_account,
+from functions.general_customer import (decode_link_account,
                                         get_customer_response,
                                         get_last_contract_account, update_contract)
 from functions.responses import set_response
@@ -13,7 +13,7 @@ class ContractView(FlaskView):
     @route('/get/<string:account>/<int:db>/<int:id_contact>')
     def get_contract(self, account: str, db: int, id_contact: int):
 
-        account = decode_id_account(account)
+        account = decode_link_account(account, db, id_contact)
 
         data = {
             'id_contact': id_contact,
@@ -43,7 +43,7 @@ class ContractView(FlaskView):
         id_database = data.get('databaseId')
         id_contact = data.get('idContact')
 
-        account = decode_id_account(account)
+        account = decode_link_account(account, id_database, id_file)
 
         data = {
             'id_contact': id_contact,

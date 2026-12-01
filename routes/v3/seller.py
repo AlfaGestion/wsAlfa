@@ -5,6 +5,7 @@ from flask import request
 from flask_classful import route
 
 from functions.Log import Log
+from functions.alfago_session import restrict_sellers
 from functions.general_customer import exec_customer_sql, get_customer_response
 from functions.responses import set_response
 from routes.v2.master import MasterView
@@ -198,6 +199,7 @@ class ViewSeller(MasterView):
         """
 
         result, error = get_customer_response(sql, f" al obtener los vendedores", True, self.token_global)
+        result = restrict_sellers(result)
 
         response = set_response(result, 200 if not error else 404, "" if not error else result[0]['message'])
         return response

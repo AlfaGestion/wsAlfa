@@ -1,7 +1,9 @@
 from flask_classful import FlaskView
-from flask import jsonify, request, abort
+from flask import g, jsonify, request, abort
 from configs.customer_connection import get_conn
 from functions.Log import Log
+from functions.alfago_session import (
+    AlfaGoError, authenticate, get_alfago_token, is_allowed_path)
 from functions.jwt import validate_token
 from functions.session import get_info_session
 from config import CTA_MAIL
@@ -28,6 +30,10 @@ class MasterView(FlaskView):
         if 'Authorization' in request.headers:
             token = request.headers['Authorization'].split(" ")[1]
             valid, result = validate_token(token, output=True)
+            if not valid:
+                alfago_token = get_alfago_token()
+                if alfago_token:
+                    return self.__authenticate_alfago(alfago_token)
             if valid:
                 try:
                     session = get_info_session(token)
@@ -44,13 +50,32 @@ class MasterView(FlaskView):
                     # response.status_code = 401
 
         if not valid:
-            response = jsonify(
-                {"message": "Invalid Token", "status_code": 401})
+            payload = {"message": "Invalid Token", "status_code": 401}
+            if is_allowed_path(request.path):
+                payload.update({"error": True, "code": "TOKEN_INVALIDO"})
+            response = jsonify(payload)
             response.status_code = 401
             return response
         else:
             self.code_account = result['account']
             self.token_global = token
+
+    def __authenticate_alfago(self, token: str):
+        """
+        Valida un token Alfa GO. Retorna None si puede continuar, o la respuesta de error
+        """
+        try:
+            session = authenticate(token)
+        except AlfaGoError as error:
+            response = jsonify(error.to_dict())
+            response.status_code = error.status
+            return response
+
+        g.alfago_session = session
+        g.alfago_token = token
+        self.code_account = session['idcliente']
+        self.token_global = token
+        return None
 
     def log(self, data, type="WARNING"):
         Log.create(data, self.code_account, type, token=self.token_global)

@@ -145,7 +145,6 @@ class ProductsView(MasterView):
         result, error = get_customer_response(
             sql, " al obtener la lista de precios", True, self.token_global)
         Log.create(result)
-        Log.create(self.token_global)
 
         response = set_response(
             result, 200 if not error else 404, "" if not error else result[0]['message'])

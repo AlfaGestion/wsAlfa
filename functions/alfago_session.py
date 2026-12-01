@@ -1,0 +1,439 @@
+"""Autenticacion Alfa GO para los endpoints legacy v2/v3.
+
+Algoritmo confirmado en AlfaCore, AlfaGoAuthService.CreateSessionAsync:
+    token     = HEX_MAYUSCULAS(32 bytes aleatorios)        -> 64 caracteres
+    TokenHash = HEX_MAYUSCULAS(SHA256(UTF8(texto del token)))
+El hash se calcula sobre el TEXTO del token, no sobre los 32 bytes originales.
+
+El token nunca se guarda ni se registra. Ver Docs/ALFAGO_AUTH.md.
+"""
+import hashlib
+import json
+import re
+import time
+
+from flask import g, request
+
+from configs.connection import get_connection
+from configs.customer_connection import connect_customer
+from functions.Log import Log
+
+PERMISSION_KEY = 'D015-WEB-ALFAGO'
+SYSTEM_CODE = 'CN000PR'
+
+_ALLOWED_PATH = re.compile(
+    r'^/api/v[23]/(seller|category|family|customer|product|cashbox|service|order|payment)(/|$)')
+_BEARER = re.compile(r'^Bearer +([0-9A-F]{64})$', re.IGNORECASE)
+_TOKEN = re.compile(r'^[0-9A-F]{64}$')
+
+_BASE_KEYS = {'idbase', 'id_base', 'databaseid', 'database_id', 'iddb'}
+_CLIENT_KEYS = {'alfacustomerid'}
+_SELLER_KEYS = {'seller', 'idseller', 'id_seller', 'sellerid', 'seller_id',
+                'vendedor', 'idvendedor', 'id_vendedor'}
+
+# POST que graban o consultan datos de un vendedor: requieren vendedor asignado.
+_SELLER_REQUIRED = re.compile(
+    r'^/api/v[23]/(order/?|order/search/?|payment/?|payment/save/?|payment/search/?|seller/visits/?)$')
+_CUSTOMER_CREATE = re.compile(r'^/api/v[23]/customer/?$')
+_SELLER_BY_ID = re.compile(r'^/api/v[23]/seller/(visitas|location)/')
+_FILE_DELETE = re.compile(r'^/api/v[23]/customer/file/')
+_PAYMENT_SAVE = re.compile(r'^/api/v[23]/payment/save/?$')
+
+# Estos POST ya escapan todos los textos y numeros antes de armar el SQL.
+_ESCAPED_ENDPOINT = re.compile(r'^/api/v3/(order/?|seller/visits/?)$')
+_CONTAINER_KEYS = {'items', 'invoices', 'methods', 'check'}
+_NUMERIC_KEYS = {'amount', 'quantity', 'dto', 'bultos'}
+_NUMBER = re.compile(r'^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$')
+
+# Limite de tokens invalidos por IP (por proceso de wfastcgi).
+MAX_FAILURES = 60
+FAILURE_WINDOW_SECONDS = 60
+_failures = {}
+
+_SESSION_SQL = """
+SELECT s.Id, s.Revocada,
+       CASE WHEN s.ExpiraUtc > SYSUTCDATETIME() THEN 1 ELSE 0 END AS Vigente,
+       LTRIM(RTRIM(s.Email)) AS Email,
+       LTRIM(RTRIM(s.IdCliente)) AS IdCliente,
+       s.IdBase,
+       LTRIM(RTRIM(s.UsuarioLocal)) AS UsuarioLocal,
+       LTRIM(RTRIM(b.idcliente)) AS BaseIdCliente,
+       b.dbname, b.dbuser, b.dbpassword, b.dbserver,
+       ISNULL(b.nombre, '') AS NombreBase, ISNULL(b.path, '') AS Path,
+       ISNULL((SELECT TOP (1) c.nombre FROM dbo.clientes c
+               WHERE c.idcliente = b.idcliente), '') AS NombreCliente,
+       (SELECT TOP (1) bc.Habilitado FROM dbo.ALFAGO_BASE_CONFIG bc
+        WHERE bc.IdBase = s.IdBase) AS BaseHabilitada,
+       (SELECT TOP (1) cc.Habilitado FROM dbo.ALFAGO_CLIENTE_CONFIG cc
+        WHERE UPPER(LTRIM(RTRIM(cc.IdCliente))) = UPPER(LTRIM(RTRIM(s.IdCliente)))) AS ClienteHabilitado,
+       (SELECT TOP (1) a.Activo FROM dbo.ALFAGO_ACCESO a
+        WHERE UPPER(LTRIM(RTRIM(a.Email))) = UPPER(LTRIM(RTRIM(s.Email)))
+          AND a.IdBase = s.IdBase) AS AccesoActivo,
+       (SELECT TOP (1) LTRIM(RTRIM(u.idcliente)) FROM dbo.users u
+        WHERE UPPER(LTRIM(RTRIM(u.[user]))) = UPPER(LTRIM(RTRIM(s.Email)))) AS UsuarioIdCliente
+FROM dbo.ALFAGO_SESIONES s
+LEFT JOIN dbo.bases b ON b.id = s.IdBase
+WHERE s.TokenHash = CAST(? AS char(64))
+"""
+
+_USER_SQL = """
+SELECT TOP (1)
+       LTRIM(RTRIM(u.NOMBRE)) AS Usuario,
+       LTRIM(RTRIM(ISNULL(u.IDVENDEDOR, ''))) AS IdVendedor,
+       ISNULL(u.Activo, 1) AS Activo,
+       ISNULL(u.EsGrupo, 0) AS EsGrupo
+FROM dbo.TA_USUARIOS u
+WHERE UPPER(LTRIM(RTRIM(ISNULL(u.SISTEMA, '')))) = ?
+  AND UPPER(LTRIM(RTRIM(ISNULL(u.NOMBRE, '')))) = UPPER(?)
+ORDER BY ISNULL(u.Activo, 1) DESC, ISNULL(u.EsGrupo, 0)
+"""
+
+_PERMISSION_SQL = """
+SELECT TOP (1) 1 AS Permitido
+FROM dbo.ALFACORE_PERMISOS_WEB_EXPLICITOS p
+WHERE UPPER(LTRIM(RTRIM(p.Usuario))) = UPPER(?)
+  AND UPPER(LTRIM(RTRIM(p.Sistema))) = ?
+  AND UPPER(LTRIM(RTRIM(p.Clave))) = ?
+"""
+
+_SELLER_SQL = """
+SELECT TOP (1) LTRIM(RTRIM(v.IdVendedor)) AS Id, LTRIM(RTRIM(ISNULL(v.Nombre, ''))) AS Nombre
+FROM dbo.V_TA_VENDEDORES v
+WHERE LTRIM(RTRIM(v.IdVendedor)) = LTRIM(RTRIM(?))
+"""
+
+
+class AlfaGoError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.message = message
+
+    def to_dict(self) -> dict:
+        return {'error': True, 'code': self.code, 'message': self.message,
+                'status_code': self.status}
+
+
+def _forbidden(code: str, message: str) -> AlfaGoError:
+    return AlfaGoError(403, code, message)
+
+
+def _unavailable() -> AlfaGoError:
+    return AlfaGoError(503, 'SERVICIO_NO_DISPONIBLE',
+                       'No se pudo validar la sesión en este momento. Intente nuevamente.')
+
+
+def is_allowed_path(path: str) -> bool:
+    return bool(_ALLOWED_PATH.match(path or ''))
+
+
+def get_alfago_token() -> str:
+    """Token Alfa GO del header Authorization, o '' si el pedido no corresponde."""
+    if not is_allowed_path(request.path):
+        return ''
+    match = _BEARER.match(request.headers.get('Authorization', ''))
+    token = match.group(1) if match else ''
+    return token if _TOKEN.match(token) else ''
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode('utf-8')).hexdigest().upper()
+
+
+def authenticate(token: str) -> dict:
+    """Valida todo el pedido. Devuelve la sesion o lanza AlfaGoError."""
+    client_ip = _client_ip()
+    _check_rate_limit(client_ip)
+
+    try:
+        session = _load_session(token)
+    except AlfaGoError as exc:
+        if exc.status == 401:
+            _register_failure(client_ip)
+        raise
+
+    # Nada de esto consulta la base del cliente.
+    _check_claims(session)
+    _check_input()
+
+    _load_user(session)
+    _apply_seller(session)
+    return session
+
+
+def _run(stage: str, action):
+    """Ejecuta un acceso a datos. Toda falla tecnica termina en 503."""
+    try:
+        return action()
+    except AlfaGoError:
+        raise
+    except Exception as exc:
+        # Solo tipo y SQLSTATE: el mensaje podria incluir datos de conexion.
+        state = exc.args[0] if exc.args else ''
+        state = state if isinstance(state, str) and re.match(r'^[0-9A-Z]{5}$', state) else ''
+        Log.create(f'Alfa GO: fallo al validar ({stage}) {type(exc).__name__} {state}', 'ALFAGO', 'ERROR')
+        raise _unavailable() from None
+
+
+def _same(left, right) -> bool:
+    return str(left or '').strip().upper() == str(right or '').strip().upper()
+
+
+def _load_session(token: str) -> dict:
+    def query():
+        central = get_connection(force_new=True)
+        if central in ('', None):
+            raise ConnectionError()
+        return central.cursor().execute(_SESSION_SQL, hash_token(token)).fetchone()
+
+    row = _run('central', query)
+    if row is None or row.Revocada or not row.Vigente:
+        # Un unico codigo: no se informa si el token existio.
+        raise AlfaGoError(401, 'SESION_INVALIDA', 'La sesión no es válida o venció. Iniciá sesión nuevamente.')
+
+    if not row.IdCliente or not _same(row.IdCliente, row.BaseIdCliente) \
+            or not _same(row.IdCliente, row.UsuarioIdCliente):
+        raise _forbidden('CLIENTE_NO_AUTORIZADO', 'El cliente no está autorizado para esta sesión.')
+    if not row.ClienteHabilitado:
+        raise _forbidden('CLIENTE_NO_HABILITADO', 'Alfa GO no está habilitado para este cliente.')
+    if not row.AccesoActivo:
+        raise _forbidden('ALFAGO_NO_HABILITADO', 'El usuario no tiene acceso activo a esta base.')
+    if not row.BaseHabilitada:
+        raise _forbidden('BASE_NO_HABILITADA', 'Alfa GO no está habilitado para esta base.')
+    if not row.UsuarioLocal:
+        raise _forbidden('USUARIO_NO_AUTORIZADO', 'El usuario no está autorizado.')
+    if not row.dbserver or not row.dbname:
+        raise _unavailable()
+
+    return {
+        # Mismas claves que devuelve get_info_session para un JWT.
+        'id': row.Id,
+        'idcliente': row.IdCliente,
+        'dbname': row.dbname,
+        'dbuser': row.dbuser,
+        'dbpassword': row.dbpassword,
+        'dbserver': row.dbserver,
+        'nombre': row.NombreCliente,
+        'company_name': row.NombreBase,
+        'path': row.Path,
+        # Datos propios de Alfa GO.
+        'id_base': row.IdBase,
+        'email': row.Email,
+        'username': row.UsuarioLocal,
+        'seller_id': '',
+        'seller_name': '',
+    }
+
+
+def _load_user(session: dict):
+    def query():
+        connection = connect_customer(session)
+        try:
+            cursor = connection.cursor()
+            user = cursor.execute(_USER_SQL, SYSTEM_CODE, session['username']).fetchone()
+            if user is None or not user.Activo or user.EsGrupo:
+                raise _forbidden('USUARIO_NO_AUTORIZADO', 'El usuario no está autorizado.')
+
+            table = cursor.execute(
+                "SELECT OBJECT_ID(N'dbo.ALFACORE_PERMISOS_WEB_EXPLICITOS', N'U')").fetchone()
+            allowed = None
+            if table[0] is not None:
+                allowed = cursor.execute(
+                    _PERMISSION_SQL, user.Usuario, SYSTEM_CODE, PERMISSION_KEY).fetchone()
+            if allowed is None:
+                raise _forbidden('PERMISO_ALFAGO_DENEGADO',
+                                 'El usuario no tiene habilitado Alfa GO en esta base.')
+
+            session['username'] = user.Usuario
+            if user.IdVendedor:
+                seller = cursor.execute(_SELLER_SQL, user.IdVendedor).fetchone()
+                if seller is not None:
+                    session['seller_id'] = seller.Id
+                    session['seller_name'] = seller.Nombre
+        finally:
+            connection.close()
+
+    _run('base del cliente', query)
+
+
+def _json_items() -> list:
+    """Objetos del body. Son los mismos que despues recibe el endpoint."""
+    body = request.get_json(silent=True)
+    return [item for item in (body if isinstance(body, list) else [body]) if isinstance(item, dict)]
+
+
+def _request_values(keys: set) -> list:
+    pairs = list((request.view_args or {}).items())
+    pairs += list(request.args.items(multi=True))
+    pairs += list(request.form.items(multi=True))
+    for item in _json_items():
+        pairs += list(item.items())
+    return [value for key, value in pairs if str(key).lower() in keys]
+
+
+def _header_text(value: str) -> str:
+    # WSGI entrega los headers en latin-1; la app puede enviarlos en UTF-8.
+    try:
+        return value.encode('latin-1').decode('utf-8')
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return value
+
+
+def _check_claims(session: dict):
+    """Lo que envia la app nunca define la sesion: solo puede coincidir con ella."""
+    clients = request.headers.getlist('X-Alfa-IdCliente') + _request_values(_CLIENT_KEYS)
+    if any(not _same(value, session['idcliente']) for value in clients):
+        raise _forbidden('CLIENTE_NO_AUTORIZADO', 'El cliente solicitado no corresponde a la sesión.')
+
+    bases = request.headers.getlist('X-Alfa-IdBase') + _request_values(_BASE_KEYS)
+    if any(not _same(value, session['id_base']) for value in bases):
+        raise _forbidden('BASE_NO_AUTORIZADA', 'La base solicitada no corresponde a la sesión.')
+
+    # La app puede identificar al usuario por su nombre o por el email del login.
+    for value in request.headers.getlist('X-Alfa-Usuario'):
+        value = _header_text(value)
+        if not _same(value, session['username']) and not _same(value, session['email']):
+            raise _forbidden('USUARIO_NO_AUTORIZADO', 'El usuario indicado no corresponde a la sesión.')
+
+
+def _check_input():
+    """Filtro para los endpoints legacy que concatenan valores en el SQL.
+
+    No reemplaza a los parametros SQL: es la barrera mientras se migran.
+    """
+    if _ESCAPED_ENDPOINT.match(request.path) and request.method == 'POST':
+        return
+
+    for values in (request.view_args or {}).values(), request.args.values(), request.form.values():
+        for value in values:
+            _check_text(value)
+
+    file_id = (request.view_args or {}).get('id')
+    if _FILE_DELETE.match(request.path) and not re.match(r'^[0-9]+$', str(file_id), re.ASCII):
+        raise AlfaGoError(400, 'SOLICITUD_INVALIDA', 'El identificador del archivo no es válido.')
+
+    for item in _json_items():
+        _check_object(item)
+
+
+def _check_text(value):
+    if isinstance(value, str) and "'" in value:
+        raise AlfaGoError(400, 'SOLICITUD_INVALIDA', 'Los datos no pueden contener comillas simples.')
+
+
+def _check_object(item: dict):
+    for key in list(item):
+        value = item[key]
+        if isinstance(value, (dict, list)):
+            if key not in _CONTAINER_KEYS:
+                # Ningun endpoint espera una estructura aca: concatenada en el
+                # SQL, su representacion incluiria comillas.
+                del item[key]
+                continue
+            for child in (value if isinstance(value, list) else [value]):
+                if not isinstance(child, dict):
+                    raise AlfaGoError(400, 'SOLICITUD_INVALIDA', f'El campo {key} no es válido.')
+                _check_object(child)
+            continue
+
+        _check_text(value)
+        if key in _NUMERIC_KEYS and isinstance(value, str) \
+                and value not in ('', 'None') and not _NUMBER.match(value):
+            raise AlfaGoError(400, 'SOLICITUD_INVALIDA', f'El campo {key} debe ser numérico.')
+
+
+def _apply_seller(session: dict):
+    """El vendedor sale siempre de TA_USUARIOS, nunca del pedido."""
+    seller_id = session['seller_id']
+
+    sent = _request_values(_SELLER_KEYS)
+    if _SELLER_BY_ID.match(request.path):
+        sent.append((request.view_args or {}).get('id'))
+    if any(str(value or '').strip() and not _same(value, seller_id) for value in sent):
+        raise _forbidden('VENDEDOR_NO_AUTORIZADO', 'El vendedor indicado no corresponde al usuario.')
+
+    if request.method != 'POST':
+        return
+    requires_seller = bool(_SELLER_REQUIRED.match(request.path))
+    if requires_seller and not seller_id:
+        raise _forbidden('VENDEDOR_NO_ASIGNADO', 'El usuario no tiene un vendedor asignado.')
+
+    if requires_seller or _CUSTOMER_CREATE.match(request.path):
+        for item in _json_items():
+            item['seller'] = seller_id
+            item['sellerName'] = session['seller_name']
+
+
+def restrict_sellers(rows: list) -> list:
+    """Con Alfa GO solo se informa el vendedor propio, y nunca su clave."""
+    session = g.get('alfago_session')
+    if not session:
+        return rows
+    if not session['seller_id']:
+        return []
+    return [{'idvendedor': session['seller_id'], 'nombre': session['seller_name'], 'clave': ''}]
+
+
+def normalize_response(response):
+    """Codigo HTTP y formato de error reales para Alfa GO. No modifica los pedidos JWT."""
+    if not get_alfago_token() or not response.is_json:
+        return response
+
+    body = response.get_json(silent=True)
+    if not isinstance(body, dict) or not body.get('error'):
+        return response
+
+    if response.status_code == 200 and _PAYMENT_SAVE.match(request.path) and body.get('data'):
+        # Guardado parcial: data trae los IDs fallidos. Un error HTTP haria que
+        # la app reenvie tambien las cobranzas que ya se grabaron.
+        body['code'] = 'OPERACION_PARCIAL'
+    else:
+        status = response.status_code
+        if status == 200:
+            status = body.get('status_code')
+            # Los endpoints legacy usan 404 para cualquier falla al operar.
+            if not isinstance(status, int) or not 400 <= status <= 599 or status == 404:
+                status = 500
+            response.status_code = status
+            body['data'] = None
+        body['status_code'] = status
+        body.setdefault('code', {
+            400: 'SOLICITUD_INVALIDA', 404: 'NO_ENCONTRADO', 405: 'METODO_NO_PERMITIDO',
+            415: 'SOLICITUD_INVALIDA',
+        }.get(status, 'ERROR_OPERACION'))
+
+    body['error'] = True
+    body['message'] = str(body.get('message') or 'No se pudo completar la operación.')
+    body.pop('detail', None)
+    response.set_data(json.dumps(body, ensure_ascii=False))
+    return response
+
+
+def _client_ip() -> str:
+    """IP real. X-Forwarded-For solo vale si lo agrego el IIS de este servidor."""
+    if request.remote_addr not in ('127.0.0.1', '::1'):
+        return request.remote_addr or ''
+    last = request.headers.get('X-Forwarded-For', '').split(',')[-1].strip()
+    match = re.match(r'^\[([^\]]+)\]|^([0-9.]+)(?::[0-9]+)?$', last)
+    # Sin IP real no se limita: todos compartirian el mismo contador.
+    return (match.group(1) or match.group(2)) if match else last
+
+
+def _check_rate_limit(client_ip: str):
+    started, count = _failures.get(client_ip, (0, 0))
+    if client_ip and count >= MAX_FAILURES and time.monotonic() - started < FAILURE_WINDOW_SECONDS:
+        raise AlfaGoError(429, 'DEMASIADOS_INTENTOS', 'Demasiados intentos. Esperá un minuto.')
+
+
+def _register_failure(client_ip: str):
+    if not client_ip:
+        return
+    now = time.monotonic()
+    if len(_failures) > 1000:
+        for key in [k for k, v in _failures.items() if now - v[0] >= FAILURE_WINDOW_SECONDS]:
+            _failures.pop(key, None)
+    started, count = _failures.get(client_ip, (now, 0))
+    if now - started >= FAILURE_WINDOW_SECONDS:
+        started, count = now, 0
+    _failures[client_ip] = (started, count + 1)

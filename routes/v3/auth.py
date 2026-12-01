@@ -1,15 +1,11 @@
 from flask import jsonify, request
 from flask_classful import FlaskView, route
 from functions.auth import is_valid_account, register_session
-from functions.general_customer import (forgot_password_customer,
-                                        forgot_password_seller,
-                                        is_valid_account_customer,
+from functions.general_customer import (is_valid_account_customer,
                                         is_valid_account_driver,
-                                        is_valid_account_public,
-                                        is_valid_autologin_contact_customer,
                                         is_valid_account_seller)
-from functions.jwt import validate_token, write_token
-from functions.responses import set_response
+from functions.jwt import remove_secrets, validate_token, write_token
+from functions.responses import access_disabled, set_response
 from functions.User import User
 from functions.Alfa.Customer import Customer
 from functions.Log import Log
@@ -21,6 +17,9 @@ TRANSPORT_ACCESS = 't'
 PUBLIC_ACCESS = 'p'
 ADMIN_ACCESS = 'a'
 AUTOLOGIN_CUSTOMER_ACCESS = 'y'
+
+# No verifican contraseña: deshabilitados.
+DISABLED_ACCESS = {PUBLIC_ACCESS, AUTOLOGIN_CUSTOMER_ACCESS}
 
 
 class ViewAuth(FlaskView):
@@ -34,6 +33,9 @@ class ViewAuth(FlaskView):
         type = (data.get("type") or ADMIN_ACCESS).strip().lower()
 
         error = False
+        if str(type).strip().lower() in DISABLED_ACCESS:
+            return access_disabled()
+
         if type == SELLER_ACCESS:
             # Si es vendedor, valido directamente contra la base de vendedor
             error, message = is_valid_account_seller(data)
@@ -51,22 +53,11 @@ class ViewAuth(FlaskView):
             if error:
                 return set_response(None, 404, "Usuario o contraseña incorrectos.")
             return data
-        elif type == AUTOLOGIN_CUSTOMER_ACCESS:
-            error = is_valid_autologin_contact_customer(data)
-            if error:
-                return set_response(None, 404, "No tiene permitido iniciar sesión")
-            return data
         elif type == TRANSPORT_ACCESS:
             # Si es un chofer, valido contra la tabla de choferes
             error = is_valid_account_driver(data)
             if error:
                 return set_response(None, 404, "Usuario o contraseña de chofer incorrectos.")
-            return data
-        elif type == PUBLIC_ACCESS:
-            # Es un usuario publico
-            error = is_valid_account_public(data)
-            if error:
-                return set_response(None, 404, "Acceso inválido")
             return data
         else:
             error = is_valid_account(data)
@@ -90,21 +81,12 @@ class ViewAuth(FlaskView):
         # return validate_token(token, output=True)
         error, result = validate_token(token, output=True)
 
-        result['password'] = ""
+        result = remove_secrets(result)
         return result
 
     @route("/forgot_password", methods=["POST"])
     def forgot_password(self):
-        data = request.get_json()
-        type = data.get("type", 'a')
-        # email = data["email"]
-        password_data = []
-        if type == 's':
-            password_data = forgot_password_seller(data)
-        elif type == 'c':
-            password_data = forgot_password_customer(data)
-
-        return jsonify(password_data)
+        return access_disabled()
 
     @route("/register", methods=["POST"])
     def register_user(self):

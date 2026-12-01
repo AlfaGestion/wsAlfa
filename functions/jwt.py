@@ -3,9 +3,27 @@ from jwt import exceptions
 # from os import getenv
 from datetime import datetime, timedelta
 # from flask import jsonify
+from config import JWT_SECRET_KEY
 from functions.responses import set_response
 
-SECRET_KEY = 'asdw2#@$a334asd4'
+# HS256 necesita una clave de 32 bytes o mas. Sin ella la API no inicia.
+if len(JWT_SECRET_KEY.encode('utf-8')) < 32:
+    raise RuntimeError('Falta JWT_SECRET_KEY en .env o tiene menos de 32 caracteres.')
+
+SECRET_KEY = JWT_SECRET_KEY
+
+# El contenido de un JWT se puede leer sin la clave: no debe incluir secretos.
+_SECRET_FIELDS = {'password', 'pass', 'pwd', 'clave', 'claveweb', 'contrasena', 'contraseña',
+                  'dbpassword', 'token'}
+
+
+def remove_secrets(data):
+    if isinstance(data, dict):
+        return {k: remove_secrets(v) for k, v in data.items()
+                if str(k).lower() not in _SECRET_FIELDS}
+    if isinstance(data, list):
+        return [remove_secrets(v) for v in data]
+    return data
 
 
 def expire_date(days: int):
@@ -15,7 +33,7 @@ def expire_date(days: int):
 
 
 def write_token(data: dict):
-    token = encode(payload={**data, "exp": expire_date(2)},
+    token = encode(payload={**remove_secrets(data), "exp": expire_date(2)},
                    key=SECRET_KEY, algorithm="HS256")
     return token.encode("UTF-8")
 

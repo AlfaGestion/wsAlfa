@@ -3,6 +3,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Firma de los JWT. Obligatoria, minimo 32 caracteres. Nunca debe estar en git.
+JWT_SECRET_KEY = os.getenv('JWT_SECRET_KEY', '')
+
 API_KEY = os.getenv('API_KEY')
 
 # Configuración Email
