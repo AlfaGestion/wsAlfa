@@ -51,8 +51,9 @@ FAILURE_WINDOW_SECONDS = 60
 _failures = {}
 
 _SESSION_SQL = """
-SELECT s.Id, s.Revocada,
+SELECT s.Id, s.Revocada, s.ExpiraUtc,
        CASE WHEN s.ExpiraUtc > SYSUTCDATETIME() THEN 1 ELSE 0 END AS Vigente,
+       {seller} AS IdVendedorSesion,
        LTRIM(RTRIM(s.Email)) AS Email,
        LTRIM(RTRIM(s.IdCliente)) AS IdCliente,
        s.IdBase,
@@ -64,13 +65,20 @@ SELECT s.Id, s.Revocada,
                WHERE c.idcliente = b.idcliente), '') AS NombreCliente,
        (SELECT TOP (1) bc.Habilitado FROM dbo.ALFAGO_BASE_CONFIG bc
         WHERE bc.IdBase = s.IdBase) AS BaseHabilitada,
+       (SELECT TOP (1) bc.VersionApi FROM dbo.ALFAGO_BASE_CONFIG bc
+        WHERE bc.IdBase = s.IdBase) AS VersionApi,
+       (SELECT TOP (1) bc.Ddns FROM dbo.ALFAGO_BASE_CONFIG bc
+        WHERE bc.IdBase = s.IdBase) AS Ddns,
        (SELECT TOP (1) cc.Habilitado FROM dbo.ALFAGO_CLIENTE_CONFIG cc
         WHERE UPPER(LTRIM(RTRIM(cc.IdCliente))) = UPPER(LTRIM(RTRIM(s.IdCliente)))) AS ClienteHabilitado,
        (SELECT TOP (1) a.Activo FROM dbo.ALFAGO_ACCESO a
         WHERE UPPER(LTRIM(RTRIM(a.Email))) = UPPER(LTRIM(RTRIM(s.Email)))
           AND a.IdBase = s.IdBase) AS AccesoActivo,
        (SELECT TOP (1) LTRIM(RTRIM(u.idcliente)) FROM dbo.users u
-        WHERE UPPER(LTRIM(RTRIM(u.[user]))) = UPPER(LTRIM(RTRIM(s.Email)))) AS UsuarioIdCliente
+        WHERE UPPER(LTRIM(RTRIM(u.[user]))) = UPPER(LTRIM(RTRIM(s.Email)))) AS UsuarioIdCliente,
+       (SELECT TOP (1) CAST(ISNULL(uc.superadmin, 0) AS bit) FROM dbo.users u
+        LEFT JOIN dbo.clientes uc ON uc.idcliente = u.idcliente
+        WHERE UPPER(LTRIM(RTRIM(u.[user]))) = UPPER(LTRIM(RTRIM(s.Email)))) AS UsuarioSuperAdmin
 FROM dbo.ALFAGO_SESIONES s
 LEFT JOIN dbo.bases b ON b.id = s.IdBase
 WHERE s.TokenHash = CAST(? AS char(64))
@@ -162,6 +170,13 @@ def authenticate(token: str) -> dict:
     return session
 
 
+def authenticate_token(token: str) -> dict:
+    """Valida solo la sesion y el usuario, sin mirar el pedido (lo usa login-vendedor)."""
+    session = _load_session(token)
+    _load_user(session)
+    return session
+
+
 def _run(stage: str, action):
     """Ejecuta un acceso a datos. Toda falla tecnica termina en 503."""
     try:
@@ -180,20 +195,45 @@ def _same(left, right) -> bool:
     return str(left or '').strip().upper() == str(right or '').strip().upper()
 
 
+_seller_column = {'exists': False, 'checked': 0.0}
+
+
+def has_session_seller_column(cursor) -> bool:
+    """ALFAGO_SESIONES.IdVendedor (sql/alfago/ALFAGO_SESIONES_IdVendedor.sql).
+
+    Mientras no se cree la columna, se sigue usando el vendedor de TA_USUARIOS.
+    """
+    now = time.monotonic()
+    if not _seller_column['exists'] and now - _seller_column['checked'] >= 60:
+        # El nombre va como parametro: no hace falta armar SQL.
+        row = cursor.execute('SELECT COL_LENGTH(?, ?)', 'dbo.ALFAGO_SESIONES', 'IdVendedor').fetchone()
+        _seller_column['exists'] = bool(row and row[0])
+        _seller_column['checked'] = now
+    return _seller_column['exists']
+
+
+def central_connection():
+    central = get_connection(force_new=True)
+    if central in ('', None):
+        raise ConnectionError()
+    return central
+
+
 def _load_session(token: str) -> dict:
     def query():
-        central = get_connection(force_new=True)
-        if central in ('', None):
-            raise ConnectionError()
-        return central.cursor().execute(_SESSION_SQL, hash_token(token)).fetchone()
+        cursor = central_connection().cursor()
+        seller = 's.IdVendedor' if has_session_seller_column(cursor) else 'CAST(NULL AS nvarchar(50))'
+        return cursor.execute(_SESSION_SQL.replace('{seller}', seller), hash_token(token)).fetchone()
 
     row = _run('central', query)
     if row is None or row.Revocada or not row.Vigente:
         # Un unico codigo: no se informa si el token existio.
         raise AlfaGoError(401, 'SESION_INVALIDA', 'La sesión no es válida o venció. Iniciá sesión nuevamente.')
 
-    if not row.IdCliente or not _same(row.IdCliente, row.BaseIdCliente) \
-            or not _same(row.IdCliente, row.UsuarioIdCliente):
+    # IdCliente es el dueño de la base. Un superadmin puede entrar a bases de otros clientes.
+    same_client = _same(row.IdCliente, row.UsuarioIdCliente) or \
+        (bool(row.UsuarioIdCliente) and bool(getattr(row, 'UsuarioSuperAdmin', False)))
+    if not row.IdCliente or not _same(row.IdCliente, row.BaseIdCliente) or not same_client:
         raise _forbidden('CLIENTE_NO_AUTORIZADO', 'El cliente no está autorizado para esta sesión.')
     if not row.ClienteHabilitado:
         raise _forbidden('CLIENTE_NO_HABILITADO', 'Alfa GO no está habilitado para este cliente.')
@@ -223,7 +263,28 @@ def _load_session(token: str) -> dict:
         'username': row.UsuarioLocal,
         'seller_id': '',
         'seller_name': '',
+        # Vendedor elegido con login-vendedor; si esta vacio se usa el de TA_USUARIOS.
+        'session_seller_id': str(getattr(row, 'IdVendedorSesion', None) or '').strip(),
+        'expires_utc': getattr(row, 'ExpiraUtc', None),
+        'version_api': (getattr(row, 'VersionApi', None) or '').strip() or None,
+        'ddns': (getattr(row, 'Ddns', None) or '').strip() or None,
     }
+
+
+def has_permission(cursor, username: str) -> bool:
+    """Permiso D015-WEB-ALFAGO. Ser administrador no lo reemplaza."""
+    table = cursor.execute(
+        "SELECT OBJECT_ID(N'dbo.ALFACORE_PERMISOS_WEB_EXPLICITOS', N'U')").fetchone()
+    if table[0] is None:
+        return False
+    return cursor.execute(_PERMISSION_SQL, username, SYSTEM_CODE, PERMISSION_KEY).fetchone() is not None
+
+
+def find_seller(cursor, seller_id: str):
+    """(Id, Nombre) del vendedor en V_TA_VENDEDORES, o None."""
+    if not str(seller_id or '').strip():
+        return None
+    return cursor.execute(_SELLER_SQL, seller_id).fetchone()
 
 
 def _load_user(session: dict):
@@ -235,22 +296,15 @@ def _load_user(session: dict):
             if user is None or not user.Activo or user.EsGrupo:
                 raise _forbidden('USUARIO_NO_AUTORIZADO', 'El usuario no está autorizado.')
 
-            table = cursor.execute(
-                "SELECT OBJECT_ID(N'dbo.ALFACORE_PERMISOS_WEB_EXPLICITOS', N'U')").fetchone()
-            allowed = None
-            if table[0] is not None:
-                allowed = cursor.execute(
-                    _PERMISSION_SQL, user.Usuario, SYSTEM_CODE, PERMISSION_KEY).fetchone()
-            if allowed is None:
+            if not has_permission(cursor, user.Usuario):
                 raise _forbidden('PERMISO_ALFAGO_DENEGADO',
                                  'El usuario no tiene habilitado Alfa GO en esta base.')
 
             session['username'] = user.Usuario
-            if user.IdVendedor:
-                seller = cursor.execute(_SELLER_SQL, user.IdVendedor).fetchone()
-                if seller is not None:
-                    session['seller_id'] = seller.Id
-                    session['seller_name'] = seller.Nombre
+            seller = find_seller(cursor, session['session_seller_id'] or user.IdVendedor)
+            if seller is not None:
+                session['seller_id'] = seller.Id
+                session['seller_name'] = seller.Nombre
         finally:
             connection.close()
 

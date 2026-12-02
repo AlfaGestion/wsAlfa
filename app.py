@@ -86,6 +86,7 @@ from routes.v2.utils import UtilsView
 from routes.v2.tables import TablesView
 from routes.v2.report import ReportView
 from routes.AGW.V1.router import agw_v1_bp
+from routes.alfago.v1 import alfago_v1_bp
 
 from routes.v2.alfa.sharedb import AlfaShareDBView
 
@@ -351,6 +352,9 @@ def admin_disabled(path: str):
 
 
 app.register_blueprint(agw_v1_bp, url_prefix='/AGW/V1')
+
+# Login de Alfa GO. Ver Docs/ALFAGO_AUTH.md.
+app.register_blueprint(alfago_v1_bp, url_prefix='/api/alfago/v1')
 
 # Endpoints generales
 AuthView.register(app, route_base=f'{API_PREFIX}')

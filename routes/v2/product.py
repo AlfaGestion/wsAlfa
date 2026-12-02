@@ -199,7 +199,7 @@ class ProductView(MasterView):
         convert(varchar,convert(decimal(15,2),p.precio6 * isnull(d.coeficiente,1))) as precio6,
         convert(varchar,convert(decimal(15,2),p.precio7 * isnull(d.coeficiente,1))) as precio7,
         convert(varchar,convert(decimal(15,2),p.precio8 * isnull(d.coeficiente,1))) as precio8,
-        ''0'' as precio9, ''0'' as precio10,isnull(p.cantidadpropuesta,1) as cantidadpropuesta
+        ''0'' as precio9, ''0'' as precio10,isnull(a.cantidadpropuesta,1) as cantidadpropuesta
         FROM VT_MA_PRECIOS_ARTICULOS p
 		LEFT JOIN V_MA_ARTICULOS a on p.idarticulo = a.idarticulo
         LEFT JOIN S_TA_EQUIV d ON d.IDUNIDAD = a.UD_TTE and a.IDARTICULO = d.IDARTICULO

@@ -262,6 +262,23 @@ class AlfaGoTests(unittest.TestCase):
                 self.assert_error(self.call(), 403, code)
                 self.assertEqual(state.connections, [])
 
+    def test_superadmin_en_base_de_otro_cliente(self):
+        state.session.UsuarioIdCliente = 'OTRO'
+        state.session.UsuarioSuperAdmin = False
+        self.assert_error(self.call(), 403, 'CLIENTE_NO_AUTORIZADO')
+        state.session.UsuarioSuperAdmin = True
+        self.assertEqual(self.call().status_code, 200)
+        # Sigue exigiendo que la base sea del cliente de la sesion.
+        state.session.BaseIdCliente = 'TERCERO'
+        self.assert_error(self.call(), 403, 'CLIENTE_NO_AUTORIZADO')
+
+    def test_vendedor_de_la_sesion_reemplaza_al_de_ta_usuarios(self):
+        state.user.IdVendedor = ''
+        state.session.IdVendedorSesion = '7'
+        response = self.post('/api/v2/order/search', {})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertIn("'NP','7'", state.customer_sql[-1])
+
     def test_headers_que_contradicen_la_sesion(self):
         cases = [('X-Alfa-IdCliente', 'OTRO', 'CLIENTE_NO_AUTORIZADO'),
                  ('X-Alfa-IdBase', '43', 'BASE_NO_AUTORIZADA'),

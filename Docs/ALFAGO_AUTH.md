@@ -3,6 +3,34 @@
 Código: `functions/alfago_session.py`, llamado desde `MasterView.before_request`
 (`routes/v2/master.py`). Pruebas: `tests/test_alfago_auth.py`.
 
+## Login (`/api/alfago/v1`)
+
+Código: `functions/alfago_login.py` y `routes/alfago/v1.py`. Pruebas: `tests/test_alfago_login.py`.
+La versión va en la ruta porque `/api/alfago/login` ya la usa otro programa.
+
+| Endpoint | Valida | Crea |
+|---|---|---|
+| `POST /api/alfago/v1/login` | `users` (login o email + contraseña), base, usuario local por `email_de`, permiso | sesión nueva |
+| `POST /api/alfago/v1/login-sistema` | `users` (solo que exista), base, `TA_USUARIOS.NOMBRE` + contraseña legacy, permiso | sesión nueva |
+| `POST /api/alfago/v1/login-vendedor` | sesión vigente de esa base y usuario, código y `clave` en `V_TA_VENDEDORES` | guarda `IdVendedor` en la sesión actual |
+
+- **Bases:** un superadmin ve todas las de `dbo.bases`; el resto, solo las de su cliente. Sin
+  `idBase` y con más de una, responde 409 `BASE_REQUIERE_SELECCION` con la lista y no crea token.
+- **Controles de la base**, en orden: existe y es del cliente (salvo superadmin), tiene fila en
+  `ALFAGO_BASE_CONFIG` (503 `BASE_SIN_CONFIGURAR`), `Habilitado = 1`, cliente habilitado en
+  `ALFAGO_CLIENTE_CONFIG` y acceso activo en `ALFAGO_ACCESO` para ese email y esa base. Los dos
+  últimos se exigen porque wsAlfa los vuelve a validar en cada pedido.
+- La sesión guarda como `IdCliente` al dueño de la base. Por eso un superadmin puede usar
+  bases de otros clientes.
+- `login-sistema` no pide la contraseña central: el email solo se usa para buscar las bases y el
+  acceso. Los datos se leen con el usuario local, cuya contraseña sí se valida.
+- `login-vendedor` necesita la columna `ALFAGO_SESIONES.IdVendedor`
+  (`sql/alfago/ALFAGO_SESIONES_IdVendedor.sql`). Sin ella responde 503. Si la sesión tiene
+  vendedor, wsAlfa usa ese; si no, el de `TA_USUARIOS.IDVENDEDOR`. Una `clave` vacía no habilita.
+- Los errores del login tienen `error` con el código (`{"error": "CODIGO", "code": "CODIGO", "message": ...}`),
+  como pide el contrato de la app.
+- Cada proceso de FastCGI permite 20 credenciales inválidas por IP por minuto.
+
 ## Token y hash
 
 Fuente: AlfaCore, rama `main`, `src/AlfaCore/Services/AlfaGoAuthService.cs`,
@@ -35,7 +63,7 @@ Para Alfa GO, en este orden:
 | Control | Origen |
 |---|---|
 | Sesión existente, vigente y no revocada | `ALFAGO_SESIONES` |
-| El cliente coincide en la sesión, la base y el usuario central | `bases`, `users` |
+| El cliente coincide en la sesión, la base y el usuario central (salvo superadmin) | `bases`, `users`, `clientes` |
 | Cliente habilitado (si no tiene fila, no lo está) | `ALFAGO_CLIENTE_CONFIG` |
 | Acceso activo para ese email y esa base | `ALFAGO_ACCESO` |
 | Base habilitada | `ALFAGO_BASE_CONFIG` |
@@ -48,7 +76,7 @@ Para Alfa GO, en este orden:
 La base del cliente se abre recién en el control de usuario. La sesión validada vale
 solo para ese pedido. El token no se guarda ni se registra.
 
-**Usuario:** se usa `ALFAGO_SESIONES.UsuarioLocal`. En `/login`, AlfaCore lo obtiene por
+**Usuario:** se usa `ALFAGO_SESIONES.UsuarioLocal`. En `/login` se obtiene por
 `email_de`; en `/login-sistema`, es el usuario cuya contraseña validó. La sesión no
 guarda qué login se usó, así que no se vuelve a buscar por email: en `login-sistema`
 podría corresponder a otra persona. Por eso, cambiar `email_de` no cierra las sesiones
@@ -110,15 +138,14 @@ cambiar un endpoint de estos grupos, hay que usar parámetros o revisar el filtr
 ## Límite de intentos
 
 Cada proceso de FastCGI permite 60 tokens de Alfa GO inválidos por IP por minuto. El
-contador se reinicia junto con la API. No cubre `/api/alfago/login` ni
-`/api/alfago/login-sistema`, que están en AlfaCore.
+contador se reinicia junto con la API. El login tiene su propio límite (ver arriba).
 
 ## Pruebas
 
 Las automáticas usan SQL simulado y no abren conexiones:
 
 ```powershell
-C:\Python310\python.exe -m unittest tests.test_alfago_auth -v
+C:\Python310\python.exe -m unittest tests.test_alfago_auth tests.test_alfago_login -v
 ```
 
 Prueba real en Git Bash. El token no se muestra ni queda en el historial, y `curl` lo
