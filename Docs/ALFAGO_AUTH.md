@@ -31,6 +31,26 @@ La versión va en la ruta porque `/api/alfago/login` ya la usa otro programa.
   como pide el contrato de la app.
 - Cada proceso de FastCGI permite 20 credenciales inválidas por IP por minuto.
 
+## Alta de clientes (`/api/alfago/v1`)
+
+Código: `functions/alfago_customer.py`. Pruebas: `tests/test_alfago_customer.py`.
+
+- Ambos exigen `Authorization: Bearer <token>` y hacen los mismos controles que un pedido de v2/v3.
+  Base, cliente, usuario y vendedor salen de la sesión; lo que mande la app se ignora.
+- `GET next-cliente` devuelve `MAX(CODIGO) + 1` de `MA_CUENTAS` entre los códigos `11201####`,
+  como `sp_web_altaCliente`. Sólo sugiere: no reserva. Si el rango llegó a `112019999`, ofrece el
+  primer hueco libre; si no hay, responde 409 `SIN_CODIGOS_DISPONIBLES`.
+- `POST create-cliente` exige `codigo` (9 dígitos, empieza con `11201`), `name` y `cuit`. Inserta en
+  `MA_CUENTAS` y `MA_CUENTASADIC` con los mismos valores que `sp_web_altaCliente`, en una transacción.
+  No usa el procedimiento: con código informado, el procedimiento actualiza en lugar de crear.
+- La restricción única es la clave primaria `CODIGO` de las dos tablas: cada base tiene su propia
+  base de datos, así que equivale a `idBase + codigo`. La verificación toma `UPDLOCK, HOLDLOCK`
+  sobre el código: una segunda alta simultánea espera y recibe 409 `CLIENTE_CODIGO_OCUPADO`.
+- `tc_default` se acepta pero no se guarda: `MA_CUENTASADIC` no tiene una columna para eso.
+- Errores: 400 `DATOS_CLIENTE_INVALIDOS`, 401 `NO_AUTORIZADO`, 409 `CLIENTE_CODIGO_OCUPADO`,
+  500 `ERROR_CREAR_CLIENTE` / `ERROR_OBTENER_CODIGO`. Los 403 y 503 de la sesión se mantienen.
+- Se registra cada pedido (usuario, idBase, vendedor, código y resultado) en el log del cliente.
+
 ## Token y hash
 
 Fuente: AlfaCore, rama `main`, `src/AlfaCore/Services/AlfaGoAuthService.cs`,

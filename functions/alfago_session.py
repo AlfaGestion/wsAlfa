@@ -63,6 +63,8 @@ SELECT s.Id, s.Revocada, s.ExpiraUtc,
        ISNULL(b.nombre, '') AS NombreBase, ISNULL(b.path, '') AS Path,
        ISNULL((SELECT TOP (1) c.nombre FROM dbo.clientes c
                WHERE c.idcliente = b.idcliente), '') AS NombreCliente,
+       ISNULL((SELECT TOP (1) LTRIM(RTRIM(c.LicenciaPrincipal)) FROM dbo.clientes c
+               WHERE c.idcliente = b.idcliente), '') AS LicenciaPrincipal,
        (SELECT TOP (1) bc.Habilitado FROM dbo.ALFAGO_BASE_CONFIG bc
         WHERE bc.IdBase = s.IdBase) AS BaseHabilitada,
        (SELECT TOP (1) bc.VersionApi FROM dbo.ALFAGO_BASE_CONFIG bc
@@ -266,6 +268,7 @@ def _load_session(token: str) -> dict:
         # Vendedor elegido con login-vendedor; si esta vacio se usa el de TA_USUARIOS.
         'session_seller_id': str(getattr(row, 'IdVendedorSesion', None) or '').strip(),
         'expires_utc': getattr(row, 'ExpiraUtc', None),
+        'licencia_principal': (getattr(row, 'LicenciaPrincipal', None) or '').strip(),
         'version_api': (getattr(row, 'VersionApi', None) or '').strip() or None,
         'ddns': (getattr(row, 'Ddns', None) or '').strip() or None,
     }

@@ -27,6 +27,7 @@ class Fake:
                           VersionApi='v2', Ddns='https://alfacentral.ddns.net/api/v2/')]
         self.base = Row(IdBase=106, IdCliente='CLI1', Nombre='Base principal', dbserver='srv',
                         dbname='db106', dbuser='u', dbpassword='clave-secreta', NombreCliente='Cliente',
+                        LicenciaPrincipal='LIC123',
                         ConfigIdBase=106, Habilitado=True, VersionApi='v2',
                         Ddns='https://alfacentral.ddns.net/api/v2/', ClienteHabilitado=True,
                         AccesoActivo=True)
@@ -155,6 +156,8 @@ class LoginTests(unittest.TestCase):
         self.assertIsNone(body['vendedor'])
         self.assertEqual(body['base'], {'idBase': 106, 'nombre': 'Base principal', 'versionApi': 'v2',
                                         'ddns': 'https://alfacentral.ddns.net/api/v2/'})
+        self.assertEqual(body['alfacore'], {'url': 'https://alfacentral.ddns.net', 'idCliente': 'CLI1',
+                                            'licenciaPrincipal': 'LIC123', 'nombreBase': 'db106'})
         self.assertEqual(response.headers['Cache-Control'], 'no-store')
         # Solo se guarda el hash.
         inserted = self.fake.inserted[0]
@@ -209,8 +212,9 @@ class LoginTests(unittest.TestCase):
         self.fake.base.IdCliente = 'OTRO'
         response = self.login(idBase=106)
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
-        # La sesion queda con el cliente dueño de la base.
+        # La sesion queda con el cliente dueño de la base, y AlfaCore usa ese cliente.
         self.assertEqual(response.get_json()['idCliente'], 'OTRO')
+        self.assertEqual(response.get_json()['alfacore']['idCliente'], 'OTRO')
         self.assertEqual(self.fake.inserted[0][2], 'OTRO')
 
     def test_base_de_otro_cliente_o_inexistente(self):
@@ -274,6 +278,15 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(body['usuario'], 'GENESIS')
         self.assertEqual(body['vendedor'], {'idVendedor': '7', 'nombre': 'Ana Vendedora'})
         self.assertEqual(self.fake.inserted[0][4], 'GENESIS')
+        self.assertEqual(body['alfacore']['nombreBase'], 'db106')
+
+    def test_alfacore_no_toma_datos_del_pedido(self):
+        body = self.login(alfacore={'idCliente': 'X', 'licenciaPrincipal': 'Y', 'nombreBase': 'Z'},
+                          licenciaPrincipal='Y', nombreBase='Z').get_json()
+        self.assertEqual(body['alfacore']['licenciaPrincipal'], 'LIC123')
+        self.assertEqual(body['alfacore']['nombreBase'], 'db106')
+        with mock.patch.dict('os.environ', {'ALFACORE_URL': 'https://otro.ejemplo/'}):
+            self.assertEqual(self.login().get_json()['alfacore']['url'], 'https://otro.ejemplo')
 
     def test_login_sistema_rechazos(self):
         self.assert_error(self.system(password='2'), 401, 'CREDENCIALES_SISTEMA_INVALIDAS')
@@ -298,6 +311,7 @@ class LoginTests(unittest.TestCase):
         data = {'id': 9, 'id_base': 106, 'username': 'GENESIS', 'email': '112010838',
                 'idcliente': 'CLI1', 'nombre': 'Cliente', 'company_name': 'Base principal',
                 'version_api': 'v2', 'ddns': 'https://x/api/v2/', 'expires_utc': EXPIRES,
+                'licencia_principal': 'LIC123',
                 'dbserver': 's', 'dbname': 'd', 'dbuser': 'u', 'dbpassword': 'p'}
         data.update(extra)
         return data
@@ -320,6 +334,8 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(body['accessToken'], base.TOKEN)
         self.assertEqual(body['vendedor'], {'idVendedor': '001', 'nombre': 'Vendedor Uno'})
         self.assertEqual(body['base']['idBase'], 106)
+        self.assertEqual(body['alfacore'], {'url': 'https://alfacentral.ddns.net', 'idCliente': 'CLI1',
+                                            'licenciaPrincipal': 'LIC123', 'nombreBase': 'd'})
         self.assertEqual(self.fake.updated, [('001', 9)])
         self.assertEqual(self.authenticated_with.args, (base.TOKEN,))
 

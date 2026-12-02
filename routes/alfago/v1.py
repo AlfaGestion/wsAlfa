@@ -4,7 +4,7 @@ La version va en la ruta porque /api/alfago/login ya la usa otro programa.
 """
 from flask import Blueprint, jsonify, request
 
-from functions import alfago_login
+from functions import alfago_customer, alfago_login
 from functions.alfago_session import AlfaGoError
 
 alfago_v1_bp = Blueprint('alfago_v1', __name__)
@@ -38,3 +38,26 @@ def login_system():
 @alfago_v1_bp.route('/login-vendedor', methods=['POST'])
 def login_seller():
     return _respond(lambda body: alfago_login.login_seller(body, request.headers.get('Authorization', '')))
+
+
+def _customer_response(action, status: int = 200):
+    try:
+        result = action(request.headers.get('Authorization', ''))
+    except AlfaGoError as error:
+        return jsonify(alfago_login.error_body(error)), error.status
+    response = jsonify(result)
+    response.status_code = status
+    # El código sugerido cambia con cada alta.
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@alfago_v1_bp.route('/next-cliente', methods=['GET'])
+def next_customer_code():
+    return _customer_response(alfago_customer.next_code)
+
+
+@alfago_v1_bp.route('/create-cliente', methods=['POST'])
+def create_customer():
+    body = request.get_json(silent=True)
+    return _customer_response(lambda authorization: alfago_customer.create(body, authorization), 201)

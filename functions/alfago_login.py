@@ -5,6 +5,7 @@ Nunca se registran contraseñas ni tokens: en ALFAGO_SESIONES solo se guarda el 
 Ver Docs/ALFAGO_AUTH.md.
 """
 import hmac
+import os
 import re
 import secrets
 import time
@@ -16,6 +17,9 @@ from functions.alfago_session import (
 from functions.general_customer import decrypt_password
 
 SESSION_DAYS = 30
+
+# Se puede cambiar con la variable de entorno ALFACORE_URL.
+DEFAULT_ALFACORE_URL = 'https://alfacentral.ddns.net'
 
 # Credenciales invalidas por IP (por proceso de wfastcgi).
 MAX_LOGIN_FAILURES = 20
@@ -56,6 +60,7 @@ SELECT TOP (1)
        ISNULL(b.nombre, '') AS Nombre,
        b.dbserver, b.dbname, b.dbuser, b.dbpassword,
        ISNULL(c.nombre, '') AS NombreCliente,
+       LTRIM(RTRIM(ISNULL(c.LicenciaPrincipal, ''))) AS LicenciaPrincipal,
        bc.IdBase AS ConfigIdBase, bc.Habilitado, bc.VersionApi, bc.Ddns,
        (SELECT TOP (1) cc.Habilitado FROM dbo.ALFAGO_CLIENTE_CONFIG cc
         WHERE UPPER(LTRIM(RTRIM(cc.IdCliente))) = UPPER(LTRIM(RTRIM(b.idcliente)))) AS ClienteHabilitado,
@@ -302,8 +307,21 @@ def _create_session(central, email: str, base, username: str) -> tuple:
     return token, expires
 
 
+def _alfacore(id_client: str, license_key: str, db_name: str) -> dict:
+    """Datos para GET {url}/api/datos-cliente. Salen de ALFA_CENTRAL, nunca del pedido.
+
+    Esa consulta no lleva ApiKey ni Authorization.
+    """
+    return {
+        'url': (os.getenv('ALFACORE_URL') or DEFAULT_ALFACORE_URL).strip().rstrip('/'),
+        'idCliente': (id_client or '').strip(),
+        'licenciaPrincipal': (license_key or '').strip(),
+        'nombreBase': (db_name or '').strip(),
+    }
+
+
 def _success(token: str, expires, email: str, username: str, id_client: str, client_name: str,
-             seller, base_data: dict) -> dict:
+             seller, base_data: dict, alfacore: dict) -> dict:
     return {
         'accessToken': token,
         'tokenType': 'Bearer',
@@ -314,6 +332,7 @@ def _success(token: str, expires, email: str, username: str, id_client: str, cli
         'cliente': client_name or '',
         'vendedor': _seller_json(seller),
         'base': base_data,
+        'alfacore': alfacore,
     }
 
 
@@ -332,7 +351,8 @@ def _finish_login(central, user, base, find_local_user) -> dict:
 
     token, expires = _create_session(central, user.UserName, base, local.Usuario)
     return _success(token, expires, user.UserName, local.Usuario, base.IdCliente,
-                    base.NombreCliente, seller, _base_summary(base))
+                    base.NombreCliente, seller, _base_summary(base),
+                    _alfacore(base.IdCliente, base.LicenciaPrincipal, base.dbname))
 
 
 # Endpoints
@@ -445,6 +465,7 @@ def login_seller(body: dict, authorization: str = '') -> dict:
         base_data = {'idBase': session['id_base'], 'nombre': session['company_name'],
                      'versionApi': session.get('version_api'), 'ddns': session.get('ddns')}
         return _success(token, session['expires_utc'], session['email'], session['username'],
-                        session['idcliente'], session['nombre'], seller, base_data)
+                        session['idcliente'], session['nombre'], seller, base_data,
+                        _alfacore(session['idcliente'], session.get('licencia_principal'), session['dbname']))
 
     return _guarded(action)
