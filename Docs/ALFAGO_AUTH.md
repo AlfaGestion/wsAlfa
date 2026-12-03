@@ -31,6 +31,27 @@ La versión va en la ruta porque `/api/alfago/login` ya la usa otro programa.
   como pide el contrato de la app.
 - Cada proceso de FastCGI permite 20 credenciales inválidas por IP por minuto.
 
+## Datos de AlfaCore (`/api/alfago/v1/datos-cliente`)
+
+Código: `functions/alfago_alfacore.py`. Pruebas: `tests/test_alfago_alfacore.py`.
+
+- El login devuelve `alfacore` (`url`, `idCliente`, `licenciaPrincipal`, `nombreBase`), leído de
+  `bases` y `clientes` de ALFA_CENTRAL.
+- La app no llama a AlfaCore directamente: `GET /api/alfago/v1/datos-cliente` con el token de Alfa GO.
+  wsAlfa consulta `{url}/api/datos-cliente` con `X-Api-Key` = `ALFACORE_BACKUP_APIKEY` del `.env`.
+  Así la clave, que también protege los backups, no llega a los celulares.
+- `GET /api/alfago/v1/padron?cuit=…` o `?dni=…` (uno solo; acepta guiones y puntos) consulta
+  `{url}/api/vb6/padron` con el mismo documento y la `licenciaPrincipal` de la sesión.
+  Devuelve **texto plano, igual que AlfaCore**: en 200 una línea separada por `|`
+  (`cuit|razón social|domicilio|…`); en 404 y 422 el mensaje de ARCA. Los errores propios
+  (400, 401, 502) son JSON. El número buscado y el resultado no se registran.
+- Si la clave no está en el `.env`, consulta sin ella y lo registra en el log. `datos-cliente`
+  funciona sin clave; `vb6/padron` no (responde 502 `ALFACORE_NO_AUTORIZADO`).
+- No usa `WS_PRODUCTINFO_API_KEY` (es sólo de productos e imágenes). La clave, el token y la licencia
+  no se registran.
+- Errores: 401 `NO_AUTORIZADO`, 404 `CLIENTE_ALFACORE_NO_ENCONTRADO`, 502 `ALFACORE_NO_AUTORIZADO`
+  (AlfaCore rechazó la clave) o `ERROR_ALFACORE`, 503 `ALFACORE_SIN_CONFIGURAR` (base sin licencia).
+
 ## Alta de clientes (`/api/alfago/v1`)
 
 Código: `functions/alfago_customer.py`. Pruebas: `tests/test_alfago_customer.py`.

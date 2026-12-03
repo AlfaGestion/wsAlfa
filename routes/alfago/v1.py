@@ -2,9 +2,9 @@
 
 La version va en la ruta porque /api/alfago/login ya la usa otro programa.
 """
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
-from functions import alfago_customer, alfago_login
+from functions import alfago_alfacore, alfago_customer, alfago_login
 from functions.alfago_session import AlfaGoError
 
 alfago_v1_bp = Blueprint('alfago_v1', __name__)
@@ -55,6 +55,23 @@ def _customer_response(action, status: int = 200):
 @alfago_v1_bp.route('/next-cliente', methods=['GET'])
 def next_customer_code():
     return _customer_response(alfago_customer.next_code)
+
+
+@alfago_v1_bp.route('/datos-cliente', methods=['GET'])
+def alfacore_customer_data():
+    return _customer_response(alfago_alfacore.customer_data)
+
+
+@alfago_v1_bp.route('/padron', methods=['GET'])
+def alfacore_padron():
+    # Mismo texto y código que /api/vb6/padron de AlfaCore. Los errores propios son JSON.
+    try:
+        text, status = alfago_alfacore.padron(request.headers.get('Authorization', ''), request.args)
+    except AlfaGoError as error:
+        return jsonify(alfago_login.error_body(error)), error.status
+    response = Response(text, status=status, mimetype='text/plain')
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @alfago_v1_bp.route('/create-cliente', methods=['POST'])
