@@ -169,6 +169,38 @@ class GeocodeTests(unittest.TestCase):
         self.get.side_effect = requests.ConnectionError(f'https://x/?key={GOOGLE_KEY}')
         self.assert_error(self.call(), 502, 'GEOCODIFICADOR_NO_DISPONIBLE')
 
+    def test_si_google_falla_usa_nominatim(self):
+        denied = Response({'status': 'REQUEST_DENIED', 'error_message': GOOGLE_KEY, 'results': []})
+        for google in (denied, Response({}, 500), requests.ConnectionError(f'https://x/?key={GOOGLE_KEY}')):
+            with self.subTest(google=google):
+                alfago_geocode._cache.clear()
+                self.get.reset_mock()
+                self.get.side_effect = [google, Response(nominatim_result())]
+                data = self.ok(self.call())
+                self.assertEqual(data['direccionNormalizada'],
+                                 'Avenida Corrientes 3360, Buenos Aires, Ciudad Autónoma de Buenos Aires, Argentina')
+                self.assertEqual(self.get.call_args_list[0].args[0], alfago_geocode.GOOGLE_URL)
+                self.assertEqual(self.get.call_args_list[1].args[0], alfago_geocode.NOMINATIM_URL)
+        log = ''.join(base.state.logs)
+        self.assertIn('Google fallo (REQUEST_DENIED), se uso Nominatim', log)
+        self.assertIn('Google fallo (conexion)', log)
+        # El resultado de Nominatim no tapa a Google en el caché: la próxima vuelve a probar Google.
+        self.get.reset_mock()
+        self.get.side_effect = None
+        self.get.return_value = Response(google_result())
+        self.assertEqual(self.ok(self.call())['direccionNormalizada'], 'Av. Corrientes 3360, C1193 CABA, Argentina')
+
+    def test_si_google_no_encuentra_no_prueba_nominatim(self):
+        self.get.return_value = Response({'status': 'ZERO_RESULTS', 'results': []})
+        self.assert_error(self.call(), 404, 'DIRECCION_NO_ENCONTRADA')
+        self.assertEqual(self.get.call_count, 1)
+
+    def test_fallan_los_dos(self):
+        self.get.side_effect = [Response({'status': 'OVER_QUERY_LIMIT', 'results': []}), Response({}, 503),
+                                Response({}, 503), Response({}, 503)]
+        self.assert_error(self.call(), 502, 'GEOCODIFICADOR_NO_DISPONIBLE')
+        self.assertIn('google OVER_QUERY_LIMIT; nominatim http 503', ''.join(base.state.logs))
+
     def test_cachea_la_misma_direccion(self):
         self.ok(self.call())
         self.ok(self.call(latitudActual=POINT[0], longitudActual=POINT[1]))

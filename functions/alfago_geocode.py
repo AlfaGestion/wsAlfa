@@ -49,6 +49,10 @@ def _unavailable():
     return _error(502, 'GEOCODIFICADOR_NO_DISPONIBLE', 'No se pudo validar la dirección en este momento.')
 
 
+class GeocoderError(Exception):
+    """Falla del proveedor. El motivo (estado o código HTTP) va al log; nunca la URL ni la clave."""
+
+
 def _not_found():
     return _error(404, 'DIRECCION_NO_ENCONTRADA', 'No se pudo localizar la dirección informada.')
 
@@ -141,7 +145,7 @@ def _same_place(address: dict, result: dict) -> bool:
 
 
 # Proveedores. Devuelven un dict con lat, lon, direccion, localidad, provincia,
-# codigoPostal y precision, None si no hay resultado, o lanzan _unavailable().
+# codigoPostal y precision, None si no hay resultado, o lanzan GeocoderError.
 
 def provider() -> str:
     name = (os.getenv('ALFAGO_GEOCODER') or '').strip().lower()
@@ -159,13 +163,13 @@ def _http_get(url: str, params: dict, headers: dict = None):
         response = requests.get(url, params=params, headers=headers or {}, timeout=TIMEOUT_SECONDS)
     except requests.RequestException:
         # Sin el mensaje: la URL lleva la dirección y, en Google, la clave.
-        raise _unavailable() from None
+        raise GeocoderError('conexion') from None
     if response.status_code != 200:
-        raise _unavailable()
+        raise GeocoderError(f'http {response.status_code}')
     try:
         return response.json()
     except ValueError:
-        raise _unavailable() from None
+        raise GeocoderError('respuesta no JSON') from None
 
 
 _GOOGLE_PRECISION = {'ROOFTOP': 'rooftop', 'RANGE_INTERPOLATED': 'interpolated',
@@ -176,7 +180,7 @@ _GOOGLE_STREET_TYPES = {'street_address', 'premise', 'subpremise', 'route', 'int
 def _google(address: dict):
     key = _google_key()
     if not key:
-        raise _unavailable()
+        raise GeocoderError('sin clave')
     text = ', '.join(part for part in (
         f"{address['calle']} {address['numero']}".strip(), address['localidad'],
         address['provincia'], address['codigoPostal'], 'Argentina') if part)
@@ -186,7 +190,7 @@ def _google(address: dict):
     if status == 'ZERO_RESULTS':
         return None
     if status != 'OK' or not body.get('results'):
-        raise _unavailable()
+        raise GeocoderError(str(status or 'sin estado')[:30])
     result = body['results'][0]
     location = result.get('geometry', {}).get('location', {})
     precision = _GOOGLE_PRECISION.get(result.get('geometry', {}).get('location_type'), 'approximate')
@@ -266,7 +270,7 @@ def _nominatim(address: dict):
     for params in queries:
         results = _nominatim_search(params)
         if not isinstance(results, list):
-            raise _unavailable()
+            raise GeocoderError('respuesta inesperada')
         for result in results:
             parsed = _nominatim_parse(result)
             if _same_place(address, parsed):
@@ -274,25 +278,44 @@ def _nominatim(address: dict):
     return None
 
 
-def _geocode(address: dict):
-    key = (provider(),) + tuple(address[k].casefold() for k, _ in _TEXT_FIELDS)
+def _geocode_with(name: str, address: dict):
+    key = (name,) + tuple(address[k].casefold() for k, _ in _TEXT_FIELDS)
     now = time.monotonic()
     with _cache_lock:
         cached = _cache.get(key)
         if cached and cached[0] > now:
             return dict(cached[1])
-    result = _google(address) if key[0] == 'google' else _nominatim(address)
+    result = _google(address) if name == 'google' else _nominatim(address)
     if result is None:
         return None
     try:
         result['lat'], result['lon'] = float(result['lat']), float(result['lon'])
     except (TypeError, ValueError):
-        raise _unavailable() from None
+        raise GeocoderError('coordenadas no numericas') from None
     with _cache_lock:
         if len(_cache) >= _CACHE_SIZE:
             _cache.clear()
         _cache[key] = (now + _CACHE_SECONDS, dict(result))
     return result
+
+
+def _geocode(address: dict) -> tuple:
+    """(resultado o None, proveedor usado, motivo de la falla de Google o '').
+
+    Si Google falla (clave rechazada, cuota, facturación, caída) se usa Nominatim. Si Google
+    responde que la dirección no existe, no se reintenta: es un resultado, no una falla.
+    """
+    name = provider()
+    if name != 'google':
+        return _geocode_with('nominatim', address), 'nominatim', ''
+    try:
+        return _geocode_with('google', address), 'google', ''
+    except GeocoderError as exc:
+        reason = str(exc)
+    try:
+        return _geocode_with('nominatim', address), 'nominatim', reason
+    except GeocoderError as exc:
+        raise GeocoderError(f'google {reason}; nominatim {exc}') from None
 
 
 def _in_argentina(lat: float, lon: float) -> bool:
@@ -312,10 +335,15 @@ def geocode_customer(body, authorization: str) -> dict:
 
     name = provider()
     try:
-        result = _geocode(address)
+        result, name, google_error = _geocode(address)
+    except GeocoderError as exc:
+        _log(session, f'{action} GEOCODIFICADOR_NO_DISPONIBLE ({name}: {exc})', 'ERROR')
+        raise _unavailable() from None
     except Exception as exc:
         _log(session, f'{action} GEOCODIFICADOR_NO_DISPONIBLE ({name}, {type(exc).__name__})', 'ERROR')
         raise _unavailable() from None
+    if google_error:
+        _log(session, f'{action} Google fallo ({google_error}), se uso Nominatim', 'WARNING')
 
     # Nunca 0,0, nada fuera de Argentina y, con calle informada, no alcanza con la localidad.
     if (result is None or _is_zero(result['lat'], result['lon'])
