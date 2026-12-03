@@ -4,7 +4,7 @@ La version va en la ruta porque /api/alfago/login ya la usa otro programa.
 """
 from flask import Blueprint, Response, jsonify, request
 
-from functions import alfago_alfacore, alfago_customer, alfago_login
+from functions import alfago_alfacore, alfago_customer, alfago_geocode, alfago_login
 from functions.alfago_session import AlfaGoError
 
 alfago_v1_bp = Blueprint('alfago_v1', __name__)
@@ -72,6 +72,12 @@ def alfacore_padron():
     response = Response(text, status=status, mimetype='text/plain')
     response.headers['Cache-Control'] = 'no-store'
     return response
+
+
+@alfago_v1_bp.route('/geocode-cliente', methods=['POST'])
+def geocode_customer():
+    body = request.get_json(silent=True)
+    return _customer_response(lambda authorization: alfago_geocode.geocode_customer(body, authorization))
 
 
 @alfago_v1_bp.route('/create-cliente', methods=['POST'])

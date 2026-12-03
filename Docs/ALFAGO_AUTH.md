@@ -72,6 +72,22 @@ Código: `functions/alfago_customer.py`. Pruebas: `tests/test_alfago_customer.py
   500 `ERROR_CREAR_CLIENTE` / `ERROR_OBTENER_CODIGO`. Los 403 y 503 de la sesión se mantienen.
 - Se registra cada pedido (usuario, idBase, vendedor, código y resultado) en el log del cliente.
 
+## Geocodificación (`POST /api/alfago/v1/geocode-cliente`)
+
+Código: `functions/alfago_geocode.py`. Pruebas: `tests/test_alfago_geocode.py`.
+
+- Exige `Authorization: Bearer <token>`. Sólo consulta: no guarda nada; la app decide si actualiza.
+- Proveedor, en el `.env` del servidor: con `ALFAGO_GEOCODER_API_KEY` usa Google Geocoding
+  (`components=country:AR`); sin clave usa Nominatim (OpenStreetMap), con una consulta por segundo
+  como máximo. `ALFAGO_GEOCODER=google|nominatim` fuerza uno. Las respuestas se cachean 24 h.
+- Exige `calle` y `localidad` o `provincia`. Rechaza (404) resultados 0,0, fuera de Argentina, que
+  sólo ubiquen la localidad o que estén en otra localidad (calles homónimas de otro pueblo).
+- Con `latitudActual`/`longitudActual` calcula la distancia: hasta 500 m `coordenadasConfiables`
+  es `true`. Sin coordenadas es `true` y `distanciaMetros` es `null`; si llegan 0,0 es `false`.
+- Errores: 400 `DIRECCION_INVALIDA` / `COORDENADAS_INVALIDAS`, 401 `NO_AUTORIZADO`,
+  404 `DIRECCION_NO_ENCONTRADA`, 502 `GEOCODIFICADOR_NO_DISPONIBLE`.
+- El log lleva el código de cliente y el resultado; nunca la dirección, las coordenadas ni el token.
+
 ## Token y hash
 
 Fuente: AlfaCore, rama `main`, `src/AlfaCore/Services/AlfaGoAuthService.cs`,
