@@ -365,6 +365,7 @@ class ViewSeller(MasterView):
             )
 
         response = []
+        skipped = []
         normalized_visits = []
 
         for index, visit in enumerate(data, start=1):
@@ -393,28 +394,36 @@ class ViewSeller(MasterView):
             if visited_raw is None or visited == '':
                 missing_fields.append('visited')
 
+            # Una visita incompleta no puede grabarse, pero no debe trabar el
+            # resto del lote: se descarta, queda en el log y se informa en la
+            # respuesta para que la app no la reenvie indefinidamente.
+            skip_reason = ""
+            normalized_date = None
             if missing_fields:
+                skip_reason = f"Faltan campos obligatorios: {', '.join(missing_fields)}."
+            else:
+                normalized_date = self._normalize_visit_date(raw_date)
+                if not normalized_date:
+                    skip_reason = f"Fecha invalida: {raw_date}."
+
+            if skip_reason:
                 self._log_visit_send(
                     index,
                     visit,
                     "",
-                    f"Faltan campos obligatorios: {', '.join(missing_fields)}.",
+                    f"Visita descartada. {skip_reason}",
+                    type="WARNING",
                     stage="VALIDACION",
                 )
-                return set_response(
-                    [],
-                    400,
-                    f"La visita #{index} no se pudo procesar porque faltan campos obligatorios: {', '.join(missing_fields)}."
-                )
-
-            normalized_date = self._normalize_visit_date(raw_date)
-            if not normalized_date:
-                self._log_visit_send(index, visit, "", f"Fecha invalida: {raw_date}.", stage="VALIDACION")
-                return set_response(
-                    [],
-                    400,
-                    f"La visita #{index} tiene una fecha invalida: {raw_date}."
-                )
+                skipped.append({
+                    "seller": id_seller,
+                    "account": account,
+                    "visited": visited,
+                    "date": raw_date,
+                    "status": "skipped",
+                    "message": f"La visita #{index} se descarto. {skip_reason}",
+                })
+                continue
 
             normalized_visits.append({
                 "index": index,
@@ -425,6 +434,13 @@ class ViewSeller(MasterView):
                 "date": normalized_date,
                 "obs": obs,
             })
+
+        if not normalized_visits:
+            return set_response(
+                skipped,
+                200,
+                f"No habia visitas validas para grabar. Descartadas: {len(skipped)}."
+            )
 
         query = self._build_visits_sql(normalized_visits)
 
@@ -497,11 +513,11 @@ class ViewSeller(MasterView):
                 "status": "ok",
             })
 
-        return set_response(
-            response,
-            200,
-            f"Visitas grabadas correctamente. Insertadas: {inserted}. Actualizadas: {updated}."
-        )
+        message = f"Visitas grabadas correctamente. Insertadas: {inserted}. Actualizadas: {updated}."
+        if skipped:
+            message += f" Descartadas por datos incompletos: {len(skipped)}."
+
+        return set_response(response + skipped, 200, message)
 
     @route('/location/<string:id>')
     def get_location(self, id: str):
