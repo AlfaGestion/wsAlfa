@@ -22,6 +22,8 @@ class SellerView(MasterView):
 
     @route('/config/<string:id_seller>')
     def get_config_seller(self, id_seller: str):
+        # La app busca la clave con el número de vendedor y esta capitalización.
+        conteo_key = "VDOR_WEB_Conteo_" + str(id_seller or '').replace("'", "''").strip()
         query = f"""
         DECLARE @MODIFICA_CLASE_PRECIO NVARCHAR(2)
         DECLARE @VISUALIZA_CLIENTES NVARCHAR(2)
@@ -103,6 +105,11 @@ class SellerView(MasterView):
         SET @DECIMALESEAN = (SELECT ISNULL(VALOR,'1') FROM TA_CONFIGURACION WHERE CLAVE = 'DECIMALESEAN')
         SET @TIPOEAN = (SELECT ISNULL(VALOR,'') FROM TA_CONFIGURACION WHERE CLAVE = 'TIPOEAN')
 
+        DECLARE @CONTEO NVARCHAR(2)
+        SET @CONTEO = (SELECT ISNULL(VALOR,'0') FROM TA_CONFIGURACION WHERE CLAVE = '{conteo_key}')
+        IF @CONTEO IS NULL OR @CONTEO = 'NO' SET @CONTEO = '0'
+        IF @CONTEO = 'SI' SET @CONTEO = '1'
+
 
         SELECT 'MODIFICA_CLASE_PRECIO' AS [key],@MODIFICA_CLASE_PRECIO as value
         UNION
@@ -140,6 +147,8 @@ class SellerView(MasterView):
         SELECT 'DECIMALESEAN' as [key], @DECIMALESEAN as value
         UNION
         SELECT 'TIPOEAN' as [key], @TIPOEAN as value
+        UNION
+        SELECT '{conteo_key}' as [key], @CONTEO as value
 
         """
 

@@ -206,6 +206,8 @@ class ViewSeller(MasterView):
 
     @route('/config/<string:id_seller>')
     def get_config_seller(self, id_seller: str):
+        # La app busca la clave con el número de vendedor y esta capitalización.
+        conteo_key = f"VDOR_WEB_Conteo_{self._escape_sql_text(id_seller)}"
         query = f"""
         DECLARE @MODIFICA_CLASE_PRECIO NVARCHAR(2)
         DECLARE @VISUALIZA_CLIENTES NVARCHAR(2)
@@ -288,6 +290,11 @@ class ViewSeller(MasterView):
 
         SET @Ocultar_tareas = (SELECT ISNULL(VALOR,'') FROM TA_CONFIGURACION WHERE CLAVE = 'VDOR_WEB_OCULTARTareas_{id_seller}')
 
+        DECLARE @CONTEO NVARCHAR(2)
+        SET @CONTEO = (SELECT ISNULL(VALOR,'0') FROM TA_CONFIGURACION WHERE CLAVE = '{conteo_key}')
+        IF @CONTEO IS NULL OR @CONTEO = 'NO' SET @CONTEO = '0'
+        IF @CONTEO = 'SI' SET @CONTEO = '1'
+
         SELECT 'MODIFICA_CLASE_PRECIO' AS [key],@MODIFICA_CLASE_PRECIO as value
         UNION
         SELECT 'SOLO_CLIENTES_VENDEDOR' AS [key],@VISUALIZA_CLIENTES as value
@@ -322,7 +329,9 @@ class ViewSeller(MasterView):
         UNION
         SELECT 'VDOR_WEB_OCULTARART' as [key], @Ocultar_art as value     
         UNION   
-        SELECT 'VDOR_WEB_OCULTARTareas' as [key], @Ocultar_tareas as value        
+        SELECT 'VDOR_WEB_OCULTARTareas' as [key], @Ocultar_tareas as value
+        UNION
+        SELECT '{conteo_key}' as [key], @CONTEO as value
 
         """
 
