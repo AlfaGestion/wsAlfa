@@ -26,8 +26,6 @@ def reset():
     state.base_owner = ('LEG',)
     state.central_error = False
     state.customer_error = False
-    state.permission_table = True
-    state.permission = True
     state.connections = []
     state.central_queries = 0
     state.customer_sql = []
@@ -36,8 +34,7 @@ def reset():
         Id=9, Revocada=False, Vigente=1, Email='ana@test.com', IdCliente='CLI1', IdBase=42,
         UsuarioLocal='ANA', BaseIdCliente='CLI1', dbname='alfagodb', dbuser='u',
         dbpassword='clave-secreta', dbserver='srv', NombreBase='Base', Path='',
-        NombreCliente='Cliente', BaseHabilitada=True, ClienteHabilitado=True,
-        AccesoActivo=True, UsuarioIdCliente='CLI1')
+        NombreCliente='Cliente', BaseHabilitada=True, UsuarioIdCliente='CLI1')
     state.user = Row(Usuario='ANA', IdVendedor='7', Activo=1, EsGrupo=0)
     state.seller = Row(Id='7', Nombre='Ana Vendedora')
 
@@ -68,11 +65,8 @@ class Cursor:
         elif 'dbo.TA_USUARIOS' in sql:
             assert params == ('CN000PR', 'ANA')
             self.row = state.user
-        elif 'OBJECT_ID' in sql:
-            self.row = (1 if state.permission_table else None,)
-        elif 'FROM dbo.ALFACORE_PERMISOS_WEB_EXPLICITOS' in sql:
-            assert params == ('ANA', 'CN000PR', 'D015-WEB-ALFAGO')
-            self.row = (1,) if state.permission else None
+        elif 'ALFACORE_PERMISOS_WEB_EXPLICITOS' in sql or 'OBJECT_ID' in sql:
+            raise AssertionError('Alfa GO ya no exige el permiso D015-WEB-ALFAGO')
         elif 'dbo.V_TA_VENDEDORES' in sql:
             assert params == ('7',)
             self.row = state.seller
@@ -248,10 +242,6 @@ class AlfaGoTests(unittest.TestCase):
             ('BaseIdCliente', 'OTRO', 'CLIENTE_NO_AUTORIZADO'),
             ('BaseIdCliente', None, 'CLIENTE_NO_AUTORIZADO'),
             ('UsuarioIdCliente', 'OTRO', 'CLIENTE_NO_AUTORIZADO'),
-            ('ClienteHabilitado', False, 'CLIENTE_NO_HABILITADO'),
-            ('ClienteHabilitado', None, 'CLIENTE_NO_HABILITADO'),
-            ('AccesoActivo', False, 'ALFAGO_NO_HABILITADO'),
-            ('AccesoActivo', None, 'ALFAGO_NO_HABILITADO'),
             ('BaseHabilitada', False, 'BASE_NO_HABILITADA'),
             ('BaseHabilitada', None, 'BASE_NO_HABILITADA'),
         ]
@@ -310,12 +300,13 @@ class AlfaGoTests(unittest.TestCase):
                 self.assert_error(self.call(), 403, 'USUARIO_NO_AUTORIZADO')
                 self.assertEqual(state.customer_sql, [])
 
-    def test_usuario_sin_permiso(self):
-        state.permission = False
-        self.assert_error(self.call(), 403, 'PERMISO_ALFAGO_DENEGADO')
-        state.permission_table = False
-        self.assert_error(self.call(), 403, 'PERMISO_ALFAGO_DENEGADO')
-        self.assertEqual(state.customer_sql, [])
+    def test_no_exige_habilitacion_por_usuario_ni_por_cliente(self):
+        # Solo cuenta ALFAGO_BASE_CONFIG: ni ALFAGO_ACCESO, ni ALFAGO_CLIENTE_CONFIG, ni el permiso.
+        self.assertEqual(self.call().status_code, 200)
+        sql = alfago_session._SESSION_SQL
+        for table in ('ALFAGO_ACCESO', 'ALFAGO_CLIENTE_CONFIG', 'ALFACORE_PERMISOS_WEB_EXPLICITOS'):
+            self.assertNotIn(table, sql)
+        self.assertIn('ALFAGO_BASE_CONFIG', sql)
 
     # Vendedor
 

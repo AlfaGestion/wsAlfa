@@ -13,7 +13,7 @@ import time
 from configs.customer_connection import connect_customer
 from functions.alfago_session import (
     SYSTEM_CODE, AlfaGoError, _client_ip, _run, _same, authenticate_token,
-    central_connection, find_seller, has_permission, has_session_seller_column, hash_token)
+    central_connection, find_seller, has_session_seller_column, hash_token)
 from functions.general_customer import decrypt_password
 
 SESSION_DAYS = 30
@@ -61,12 +61,7 @@ SELECT TOP (1)
        b.dbserver, b.dbname, b.dbuser, b.dbpassword,
        ISNULL(c.nombre, '') AS NombreCliente,
        LTRIM(RTRIM(ISNULL(c.LicenciaPrincipal, ''))) AS LicenciaPrincipal,
-       bc.IdBase AS ConfigIdBase, bc.Habilitado, bc.VersionApi, bc.Ddns,
-       (SELECT TOP (1) cc.Habilitado FROM dbo.ALFAGO_CLIENTE_CONFIG cc
-        WHERE UPPER(LTRIM(RTRIM(cc.IdCliente))) = UPPER(LTRIM(RTRIM(b.idcliente)))) AS ClienteHabilitado,
-       (SELECT TOP (1) a.Activo FROM dbo.ALFAGO_ACCESO a
-        WHERE UPPER(LTRIM(RTRIM(a.Email))) = UPPER(LTRIM(RTRIM(?)))
-          AND a.IdBase = b.id) AS AccesoActivo
+       bc.IdBase AS ConfigIdBase, bc.Habilitado, bc.VersionApi, bc.Ddns
 FROM dbo.bases b
 LEFT JOIN dbo.clientes c ON c.idcliente = b.idcliente
 LEFT JOIN dbo.ALFAGO_BASE_CONFIG bc ON bc.IdBase = b.id
@@ -270,20 +265,17 @@ def _select_base(cursor, user, id_base):
                              bases=[_base_summary(b, with_client=True) for b in bases])
         id_base = bases[0].IdBase
 
-    base = cursor.execute(_BASE_SQL, user.UserName, id_base).fetchone()
+    base = cursor.execute(_BASE_SQL, id_base).fetchone()
     # Una base inexistente responde igual que una ajena.
     if base is None or (not user.SuperAdmin and not _same(base.IdCliente, user.IdCliente)) \
             or not base.IdCliente:
         raise LoginError(403, 'BASE_NO_AUTORIZADA', 'La base no está autorizada para este usuario.')
     if base.ConfigIdBase is None:
         raise _not_configured()
+    # Lo único que se configura es la base (ALFAGO_BASE_CONFIG): habilitada y VersionApi.
+    # No hay habilitación por cliente ni por usuario.
     if not base.Habilitado:
         raise LoginError(403, 'BASE_NO_HABILITADA', 'Alfa GO no está habilitado para esta base.')
-    # wsAlfa vuelve a exigir estas dos en cada pedido: sin ellas la sesion no serviria.
-    if not base.ClienteHabilitado:
-        raise LoginError(403, 'CLIENTE_NO_HABILITADO', 'Alfa GO no está habilitado para este cliente.')
-    if not base.AccesoActivo:
-        raise LoginError(403, 'ALFAGO_NO_HABILITADO', 'El usuario no tiene acceso activo a esta base.')
     if not base.dbserver or not base.dbname:
         raise _not_configured()
     return base
@@ -337,14 +329,11 @@ def _success(token: str, expires, email: str, username: str, id_client: str, cli
 
 
 def _finish_login(central, user, base, find_local_user) -> dict:
-    """Valida el usuario local y el permiso, y crea la sesion."""
+    """Valida el usuario local y crea la sesion."""
     connection = _open_base(base)
     try:
         cursor = connection.cursor()
         local = find_local_user(cursor)
-        if not has_permission(cursor, local.Usuario):
-            raise LoginError(403, 'PERMISO_ALFAGO_DENEGADO',
-                             'El usuario no tiene habilitado Alfa GO en esta base.')
         seller = find_seller(cursor, local.IdVendedor)
     finally:
         connection.close()
@@ -430,8 +419,7 @@ def login_seller(body: dict, authorization: str = '') -> dict:
         if not _TOKEN.match(token):
             raise LoginError(401, 'SESION_INVALIDA', 'La sesión no es válida o venció. Iniciá sesión nuevamente.')
 
-        # Mismos controles que cada pedido de v2/v3: sesion, cliente, acceso, base,
-        # usuario activo y permiso.
+        # Mismos controles que cada pedido de v2/v3: sesion, cliente, base y usuario activo.
         session = authenticate_token(token)
         if not _same(session['id_base'], id_base) or not _same(session['username'], username):
             raise LoginError(401, 'SESION_INVALIDA', 'La sesión no corresponde a la base o al usuario indicado.')

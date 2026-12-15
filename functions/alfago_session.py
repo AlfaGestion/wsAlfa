@@ -18,7 +18,6 @@ from configs.connection import get_connection
 from configs.customer_connection import connect_customer
 from functions.Log import Log
 
-PERMISSION_KEY = 'D015-WEB-ALFAGO'
 SYSTEM_CODE = 'CN000PR'
 
 _ALLOWED_PATH = re.compile(
@@ -71,11 +70,6 @@ SELECT s.Id, s.Revocada, s.ExpiraUtc,
         WHERE bc.IdBase = s.IdBase) AS VersionApi,
        (SELECT TOP (1) bc.Ddns FROM dbo.ALFAGO_BASE_CONFIG bc
         WHERE bc.IdBase = s.IdBase) AS Ddns,
-       (SELECT TOP (1) cc.Habilitado FROM dbo.ALFAGO_CLIENTE_CONFIG cc
-        WHERE UPPER(LTRIM(RTRIM(cc.IdCliente))) = UPPER(LTRIM(RTRIM(s.IdCliente)))) AS ClienteHabilitado,
-       (SELECT TOP (1) a.Activo FROM dbo.ALFAGO_ACCESO a
-        WHERE UPPER(LTRIM(RTRIM(a.Email))) = UPPER(LTRIM(RTRIM(s.Email)))
-          AND a.IdBase = s.IdBase) AS AccesoActivo,
        (SELECT TOP (1) LTRIM(RTRIM(u.idcliente)) FROM dbo.users u
         WHERE UPPER(LTRIM(RTRIM(u.[user]))) = UPPER(LTRIM(RTRIM(s.Email)))) AS UsuarioIdCliente,
        (SELECT TOP (1) CAST(ISNULL(uc.superadmin, 0) AS bit) FROM dbo.users u
@@ -96,14 +90,6 @@ FROM dbo.TA_USUARIOS u
 WHERE UPPER(LTRIM(RTRIM(ISNULL(u.SISTEMA, '')))) = ?
   AND UPPER(LTRIM(RTRIM(ISNULL(u.NOMBRE, '')))) = UPPER(?)
 ORDER BY ISNULL(u.Activo, 1) DESC, ISNULL(u.EsGrupo, 0)
-"""
-
-_PERMISSION_SQL = """
-SELECT TOP (1) 1 AS Permitido
-FROM dbo.ALFACORE_PERMISOS_WEB_EXPLICITOS p
-WHERE UPPER(LTRIM(RTRIM(p.Usuario))) = UPPER(?)
-  AND UPPER(LTRIM(RTRIM(p.Sistema))) = ?
-  AND UPPER(LTRIM(RTRIM(p.Clave))) = ?
 """
 
 _SELLER_SQL = """
@@ -237,10 +223,7 @@ def _load_session(token: str) -> dict:
         (bool(row.UsuarioIdCliente) and bool(getattr(row, 'UsuarioSuperAdmin', False)))
     if not row.IdCliente or not _same(row.IdCliente, row.BaseIdCliente) or not same_client:
         raise _forbidden('CLIENTE_NO_AUTORIZADO', 'El cliente no está autorizado para esta sesión.')
-    if not row.ClienteHabilitado:
-        raise _forbidden('CLIENTE_NO_HABILITADO', 'Alfa GO no está habilitado para este cliente.')
-    if not row.AccesoActivo:
-        raise _forbidden('ALFAGO_NO_HABILITADO', 'El usuario no tiene acceso activo a esta base.')
+    # Solo se configura la base (ALFAGO_BASE_CONFIG). Deshabilitarla corta las sesiones abiertas.
     if not row.BaseHabilitada:
         raise _forbidden('BASE_NO_HABILITADA', 'Alfa GO no está habilitado para esta base.')
     if not row.UsuarioLocal:
@@ -274,15 +257,6 @@ def _load_session(token: str) -> dict:
     }
 
 
-def has_permission(cursor, username: str) -> bool:
-    """Permiso D015-WEB-ALFAGO. Ser administrador no lo reemplaza."""
-    table = cursor.execute(
-        "SELECT OBJECT_ID(N'dbo.ALFACORE_PERMISOS_WEB_EXPLICITOS', N'U')").fetchone()
-    if table[0] is None:
-        return False
-    return cursor.execute(_PERMISSION_SQL, username, SYSTEM_CODE, PERMISSION_KEY).fetchone() is not None
-
-
 def find_seller(cursor, seller_id: str):
     """(Id, Nombre) del vendedor en V_TA_VENDEDORES, o None."""
     if not str(seller_id or '').strip():
@@ -296,12 +270,9 @@ def _load_user(session: dict):
         try:
             cursor = connection.cursor()
             user = cursor.execute(_USER_SQL, SYSTEM_CODE, session['username']).fetchone()
+            # Cualquier usuario activo de la base puede usar Alfa GO.
             if user is None or not user.Activo or user.EsGrupo:
                 raise _forbidden('USUARIO_NO_AUTORIZADO', 'El usuario no está autorizado.')
-
-            if not has_permission(cursor, user.Usuario):
-                raise _forbidden('PERMISO_ALFAGO_DENEGADO',
-                                 'El usuario no tiene habilitado Alfa GO en esta base.')
 
             session['username'] = user.Usuario
             seller = find_seller(cursor, session['session_seller_id'] or user.IdVendedor)

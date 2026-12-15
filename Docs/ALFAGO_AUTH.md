@@ -10,16 +10,18 @@ La versión va en la ruta porque `/api/alfago/login` ya la usa otro programa.
 
 | Endpoint | Valida | Crea |
 |---|---|---|
-| `POST /api/alfago/v1/login` | `users` (login o email + contraseña), base, usuario local por `email_de`, permiso | sesión nueva |
-| `POST /api/alfago/v1/login-sistema` | `users` (solo que exista), base, `TA_USUARIOS.NOMBRE` + contraseña legacy, permiso | sesión nueva |
+| `POST /api/alfago/v1/login` | `users` (login o email + contraseña), base, usuario local por `email_de` | sesión nueva |
+| `POST /api/alfago/v1/login-sistema` | `users` (solo que exista), base, `TA_USUARIOS.NOMBRE` + contraseña legacy | sesión nueva |
 | `POST /api/alfago/v1/login-vendedor` | sesión vigente de esa base y usuario, código y `clave` en `V_TA_VENDEDORES` | guarda `IdVendedor` en la sesión actual |
 
 - **Bases:** un superadmin ve todas las de `dbo.bases`; el resto, solo las de su cliente. Sin
   `idBase` y con más de una, responde 409 `BASE_REQUIERE_SELECCION` con la lista y no crea token.
 - **Controles de la base**, en orden: existe y es del cliente (salvo superadmin), tiene fila en
-  `ALFAGO_BASE_CONFIG` (503 `BASE_SIN_CONFIGURAR`), `Habilitado = 1`, cliente habilitado en
-  `ALFAGO_CLIENTE_CONFIG` y acceso activo en `ALFAGO_ACCESO` para ese email y esa base. Los dos
-  últimos se exigen porque wsAlfa los vuelve a validar en cada pedido.
+  `ALFAGO_BASE_CONFIG` (503 `BASE_SIN_CONFIGURAR`) y `Habilitado = 1`.
+- **Lo único que se configura es la base**, en `ALFAGO_BASE_CONFIG`: si está habilitada y con qué
+  `VersionApi` (se devuelve en `base.versionApi`). Cualquier usuario activo de una base habilitada
+  puede entrar: no se usan `ALFAGO_ACCESO`, `ALFAGO_CLIENTE_CONFIG` ni el permiso `D015-WEB-ALFAGO`
+  (desde el 14/12/2026).
 - La sesión guarda como `IdCliente` al dueño de la base. Por eso un superadmin puede usar
   bases de otros clientes.
 - `login-sistema` no pide la contraseña central: el email solo se usa para buscar las bases y el
@@ -136,13 +138,10 @@ Para Alfa GO, en este orden:
 |---|---|
 | Sesión existente, vigente y no revocada | `ALFAGO_SESIONES` |
 | El cliente coincide en la sesión, la base y el usuario central (salvo superadmin) | `bases`, `users`, `clientes` |
-| Cliente habilitado (si no tiene fila, no lo está) | `ALFAGO_CLIENTE_CONFIG` |
-| Acceso activo para ese email y esa base | `ALFAGO_ACCESO` |
 | Base habilitada | `ALFAGO_BASE_CONFIG` |
 | Los headers `X-Alfa-*`, la URL y el JSON no contradicen la sesión | pedido |
 | Los datos de entrada son válidos | pedido |
 | Usuario activo y que no sea grupo, con `SISTEMA = 'CN000PR'` | `TA_USUARIOS` |
-| Permiso `D015-WEB-ALFAGO` (ser administrador no lo reemplaza) | `ALFACORE_PERMISOS_WEB_EXPLICITOS` |
 | Vendedor y nombre | `TA_USUARIOS.IDVENDEDOR`, `V_TA_VENDEDORES` |
 
 La base del cliente se abre recién en el control de usuario. La sesión validada vale
@@ -152,8 +151,8 @@ solo para ese pedido. El token no se guarda ni se registra.
 `email_de`; en `/login-sistema`, es el usuario cuya contraseña validó. La sesión no
 guarda qué login se usó, así que no se vuelve a buscar por email: en `login-sistema`
 podría corresponder a otra persona. Por eso, cambiar `email_de` no cierra las sesiones
-abiertas. Para cortar el acceso hay que revocar la sesión, desactivar el acceso o el
-usuario, o quitar el permiso.
+abiertas. Para cortar el acceso hay que revocar la sesión, desactivar el usuario o
+deshabilitar la base (esto último corta todas las sesiones de esa base).
 
 ## Vendedor
 
@@ -176,7 +175,7 @@ comprobantes ni la caja: se comparten dentro de la base, como con JWT.
 |---|---|
 | 400 | `SOLICITUD_INVALIDA` |
 | 401 | `SESION_INVALIDA`, `TOKEN_INVALIDO` |
-| 403 | `CLIENTE_NO_AUTORIZADO`, `CLIENTE_NO_HABILITADO`, `ALFAGO_NO_HABILITADO`, `BASE_NO_AUTORIZADA`, `BASE_NO_HABILITADA`, `USUARIO_NO_AUTORIZADO`, `PERMISO_ALFAGO_DENEGADO`, `VENDEDOR_NO_AUTORIZADO`, `VENDEDOR_NO_ASIGNADO` |
+| 403 | `CLIENTE_NO_AUTORIZADO`, `BASE_NO_AUTORIZADA`, `BASE_NO_HABILITADA`, `USUARIO_NO_AUTORIZADO`, `VENDEDOR_NO_AUTORIZADO`, `VENDEDOR_NO_ASIGNADO` |
 | 404 | `NO_ENCONTRADO` (la ruta no existe) |
 | 405 | `METODO_NO_PERMITIDO` |
 | 429 | `DEMASIADOS_INTENTOS` |

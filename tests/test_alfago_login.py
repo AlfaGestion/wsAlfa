@@ -29,11 +29,9 @@ class Fake:
                         dbname='db106', dbuser='u', dbpassword='clave-secreta', NombreCliente='Cliente',
                         LicenciaPrincipal='LIC123',
                         ConfigIdBase=106, Habilitado=True, VersionApi='v2',
-                        Ddns='https://alfacentral.ddns.net/api/v2/', ClienteHabilitado=True,
-                        AccesoActivo=True)
+                        Ddns='https://alfacentral.ddns.net/api/v2/')
         self.local_by_email = Row(Usuario='GENESIS', IdVendedor='')
         self.local_by_name = Row(Usuario='GENESIS', IdVendedor='7', Password=encrypt('1'))
-        self.permission = True
         self.seller = Row(Id='7', Nombre='Ana Vendedora')
         self.seller_password = Row(Id='001', Nombre='Vendedor Uno', Clave='clave')
         self.column = True
@@ -58,7 +56,7 @@ class Cursor:
         elif 'WHERE ? = 1' in sql:
             self.result = f.bases
         elif 'WHERE b.id = ?' in sql:
-            self.result = f.base if params[1] == f.base.IdBase else None
+            self.result = f.base if params[0] == f.base.IdBase else None
         elif 'INSERT INTO dbo.ALFAGO_SESIONES' in sql:
             f.inserted.append(params)
             self.result = (EXPIRES,)
@@ -71,10 +69,8 @@ class Cursor:
             self.result = f.local_by_email
         elif 'TA_USUARIOS' in sql:
             self.result = f.local_by_name
-        elif 'OBJECT_ID' in sql:
-            self.result = (1,)
-        elif 'ALFACORE_PERMISOS_WEB_EXPLICITOS' in sql:
-            self.result = (1,) if f.permission else None
+        elif 'ALFACORE_PERMISOS_WEB_EXPLICITOS' in sql or 'OBJECT_ID' in sql:
+            raise AssertionError('Alfa GO ya no exige el permiso D015-WEB-ALFAGO')
         elif 'clave' in sql:
             self.result = f.seller_password
         elif 'V_TA_VENDEDORES' in sql:
@@ -227,8 +223,6 @@ class LoginTests(unittest.TestCase):
     def test_controles_de_la_base(self):
         cases = [('ConfigIdBase', None, 503, 'BASE_SIN_CONFIGURAR'),
                  ('Habilitado', False, 403, 'BASE_NO_HABILITADA'),
-                 ('ClienteHabilitado', None, 403, 'CLIENTE_NO_HABILITADO'),
-                 ('AccesoActivo', False, 403, 'ALFAGO_NO_HABILITADO'),
                  ('dbname', None, 503, 'BASE_SIN_CONFIGURAR')]
         for field, value, status, code in cases:
             with self.subTest(field=field):
@@ -242,10 +236,15 @@ class LoginTests(unittest.TestCase):
         body = self.assert_error(self.login(), 401, 'USUARIO_REQUIERE_LOGIN_SISTEMA')
         self.assertEqual((body['email'], body['idBase']), ('112010838', 106))
 
-    def test_sin_permiso(self):
-        self.fake.permission = False
-        self.assert_error(self.login(), 403, 'PERMISO_ALFAGO_DENEGADO')
-        self.assertEqual(self.fake.inserted, [])
+    def test_no_exige_habilitacion_por_usuario_ni_por_cliente(self):
+        # Cualquier usuario de una base habilitada entra: solo cuenta ALFAGO_BASE_CONFIG.
+        for sql in (alfago_login._BASE_SQL, alfago_login._BASES_SQL):
+            for table in ('ALFAGO_ACCESO', 'ALFAGO_CLIENTE_CONFIG', 'ALFACORE_PERMISOS_WEB_EXPLICITOS'):
+                self.assertNotIn(table, sql)
+        response = self.login(idBase=106)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(response.get_json()['base']['versionApi'], 'v2')
+        self.assertEqual(len(self.fake.inserted), 1)
 
     def test_caida_de_la_base_central(self):
         with mock.patch.object(alfago_login, 'central_connection', side_effect=RuntimeError('clave-secreta')):
@@ -299,9 +298,7 @@ class LoginTests(unittest.TestCase):
         self.assert_error(self.system(idBase=None), 400, 'SOLICITUD_INVALIDA')
         self.assertEqual(self.fake.inserted, [])
 
-    def test_login_sistema_sin_permiso_o_base_ajena(self):
-        self.fake.permission = False
-        self.assert_error(self.system(), 403, 'PERMISO_ALFAGO_DENEGADO')
+    def test_login_sistema_base_ajena(self):
         self.fake.base.IdCliente = 'OTRO'
         self.assert_error(self.system(), 403, 'BASE_NO_AUTORIZADA')
 
