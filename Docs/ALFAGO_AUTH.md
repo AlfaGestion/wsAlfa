@@ -52,6 +52,21 @@ Código: `functions/alfago_alfacore.py`. Pruebas: `tests/test_alfago_alfacore.py
 - Errores: 401 `NO_AUTORIZADO`, 404 `CLIENTE_ALFACORE_NO_ENCONTRADO`, 502 `ALFACORE_NO_AUTORIZADO`
   (AlfaCore rechazó la clave) o `ERROR_ALFACORE`, 503 `ALFACORE_SIN_CONFIGURAR` (base sin licencia).
 
+### PDF de un comprobante (`/api/alfago/v1/comprobante-pdf`)
+
+- `GET /api/alfago/v1/comprobante-pdf?tc=FC&idComprobante=000800030937A`
+  (o `?comprobante=FC/000800030937A`). Responde `application/pdf`, `Content-Disposition: inline`.
+- wsAlfa no arma el PDF: consulta `{url}/api/comprobantes/pdf?tc=…&idComprobante=…&licenciaPrincipal=…&nombreBase=…`
+  con `X-Api-Key`. AlfaCore lo genera con `FacturaDocumentService.GeneratePdfAsync`, es decir
+  con la plantilla de `CORE_DocumentTemplate` (por tipo de documento y unidad de negocio) y el mismo
+  renderizador que la vista previa del diseñador. Así no hay plantillas duplicadas.
+- **Contrato que tiene que cumplir AlfaCore:** 200 con el PDF (empieza con `%PDF`), 404 si el
+  comprobante no existe en `V_MV_Cpte`, 400 si los datos son inválidos, 401/403 si la clave no es válida.
+- Errores propios (JSON): 400 `SOLICITUD_INVALIDA`, 401 `NO_AUTORIZADO`, 404 `COMPROBANTE_NO_ENCONTRADO`,
+  502 `ALFACORE_NO_AUTORIZADO` o `ERROR_ALFACORE` (también si la respuesta no es un PDF),
+  503 `ALFACORE_SIN_CONFIGURAR`. Espera hasta 60 segundos.
+- Como el resto de los comprobantes, no se filtra por vendedor: se comparte dentro de la base.
+
 ## Alta de clientes (`/api/alfago/v1`)
 
 Código: `functions/alfago_customer.py`. Pruebas: `tests/test_alfago_customer.py`.

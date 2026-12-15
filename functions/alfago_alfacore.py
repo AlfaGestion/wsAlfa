@@ -2,6 +2,7 @@
 
     GET /api/alfago/v1/datos-cliente  ->  {url}/api/datos-cliente
     GET /api/alfago/v1/padron         ->  {url}/api/vb6/padron
+    GET /api/alfago/v1/comprobante-pdf -> {url}/api/comprobantes/pdf
 
 La clave (ALFACORE_BACKUP_APIKEY, la misma que usan las otras llamadas protegidas a AlfaCore)
 queda en el .env del servidor y nunca llega a los celulares. idCliente, licenciaPrincipal y
@@ -18,6 +19,13 @@ from functions.alfago_customer import _authenticate, _error, _log
 from functions.alfago_login import _alfacore
 
 TIMEOUT_SECONDS = 20
+# El PDF lo arma AlfaCore con Chromium: tarda más que una consulta.
+PDF_TIMEOUT_SECONDS = 60
+PDF_PATH = '/api/comprobantes/pdf'
+PDF_MAX_BYTES = 20 * 1024 * 1024
+
+_TC = re.compile(r'^[A-Z0-9]{1,4}$', re.ASCII)
+_ID_COMPROBANTE = re.compile(r'^[A-Z0-9]{1,20}$', re.ASCII)
 
 _CUIT = re.compile(r'^[0-9]{11}$', re.ASCII)
 _DNI = re.compile(r'^[0-9]{6,8}$', re.ASCII)
@@ -36,17 +44,18 @@ def _session_alfacore(authorization: str, action: str) -> tuple:
     return session, data
 
 
-def _request(session: dict, url: str, path: str, params: dict, action: str):
+def _request(session: dict, url: str, path: str, params: dict, action: str,
+             accept: str = 'application/json, text/plain', timeout: int = TIMEOUT_SECONDS):
     """GET a AlfaCore con X-Api-Key. Devuelve la respuesta o lanza AlfaGoError si no conecta
     o si AlfaCore rechaza la clave."""
-    headers = {'Accept': 'application/json, text/plain'}
+    headers = {'Accept': accept}
     key = api_key()
     if key:
         headers['X-Api-Key'] = key
     else:
         _log(session, f'{action} sin ALFACORE_BACKUP_APIKEY en el .env', 'WARNING')
     try:
-        response = requests.get(f'{url}{path}', params=params, headers=headers, timeout=TIMEOUT_SECONDS)
+        response = requests.get(f'{url}{path}', params=params, headers=headers, timeout=timeout)
     except requests.RequestException as exc:
         # Sin el mensaje: incluye la URL con la licencia.
         _log(session, f'{action} ERROR conexion {type(exc).__name__}', 'ERROR')
@@ -124,3 +133,52 @@ def padron(authorization: str, args) -> tuple:
         return html.unescape(response.text), status
     _log(session, f'{action} AlfaCore respondio {status}', 'ERROR')
     raise _error(502, 'ERROR_ALFACORE', 'No se pudo consultar AlfaCore.', alfacoreStatus=status)
+
+
+def _voucher(args) -> tuple:
+    """(tc, idComprobante) del pedido: ?tc=FC&idComprobante=000800030937A o
+    ?comprobante=FC/000800030937A. Se recortan los espacios, como el LTRIM(RTRIM()) de AlfaCore."""
+    combined = str(args.get('comprobante') or '').strip()
+    if combined:
+        tc, _, number = combined.partition('/')
+    else:
+        tc, number = args.get('tc'), args.get('idComprobante')
+    tc = str(tc or '').strip().upper()
+    number = str(number or '').strip().upper()
+    if not _TC.match(tc) or not _ID_COMPROBANTE.match(number):
+        raise _error(400, 'SOLICITUD_INVALIDA',
+                     'Informá el comprobante: tc e idComprobante, por ejemplo FC y 000800030937A.')
+    return tc, number
+
+
+def voucher_pdf(authorization: str, args) -> tuple:
+    """(bytes del PDF, nombre de archivo).
+
+    AlfaCore lo genera con FacturaDocumentService.GeneratePdfAsync: la misma plantilla de
+    CORE_DocumentTemplate y el mismo renderizador que la vista previa del diseñador.
+    """
+    session, data = _session_alfacore(authorization, 'comprobante-pdf')
+    tc, number = _voucher(args)
+    params = {'tc': tc, 'idComprobante': number,
+              'licenciaPrincipal': data['licenciaPrincipal'], 'nombreBase': data['nombreBase']}
+    action = f'comprobante-pdf {tc}/{number}'
+    response = _request(session, data['url'], PDF_PATH, params, action,
+                        accept='application/pdf', timeout=PDF_TIMEOUT_SECONDS)
+    status = response.status_code
+    if status == 404:
+        _log(session, f'{action} no encontrado')
+        raise _error(404, 'COMPROBANTE_NO_ENCONTRADO', 'No se encontró el comprobante.')
+    if status == 400:
+        _log(session, f'{action} AlfaCore rechazo los datos (400)')
+        raise _error(400, 'SOLICITUD_INVALIDA', 'AlfaCore rechazó los datos del comprobante.')
+    if status != 200:
+        _log(session, f'{action} AlfaCore respondio {status}', 'ERROR')
+        raise _error(502, 'ERROR_ALFACORE', 'No se pudo generar el PDF del comprobante.', alfacoreStatus=status)
+
+    content = response.content or b''
+    if not content.startswith(b'%PDF') or len(content) > PDF_MAX_BYTES:
+        _log(session, f'{action} AlfaCore no devolvio un PDF valido ({len(content)} bytes)', 'ERROR')
+        raise _error(502, 'ERROR_ALFACORE', 'AlfaCore devolvió una respuesta inválida.')
+
+    _log(session, f'{action} OK {len(content)} bytes')
+    return content, f'{tc}-{number}.pdf'

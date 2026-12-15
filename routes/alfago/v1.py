@@ -74,6 +74,19 @@ def alfacore_padron():
     return response
 
 
+@alfago_v1_bp.route('/comprobante-pdf', methods=['GET'])
+def alfacore_voucher_pdf():
+    # El PDF lo genera AlfaCore con la plantilla de la base. Los errores son JSON.
+    try:
+        content, filename = alfago_alfacore.voucher_pdf(request.headers.get('Authorization', ''), request.args)
+    except AlfaGoError as error:
+        return jsonify(alfago_login.error_body(error)), error.status
+    response = Response(content, status=200, mimetype='application/pdf')
+    response.headers['Content-Disposition'] = f'inline; filename="{filename}"'
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @alfago_v1_bp.route('/geocode-cliente', methods=['POST'])
 def geocode_customer():
     body = request.get_json(silent=True)

@@ -17,11 +17,15 @@ KEY = 'clave-alfacore-de-prueba'
 DATA = {'idCliente': '112010838', 'idWeb': '1', 'idBase': 97, 'nombreBase': 'GENESIS', 'bases': []}
 
 
+PDF = b'%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF'
+
+
 class Response:
-    def __init__(self, status=200, body=DATA, text=''):
+    def __init__(self, status=200, body=DATA, text='', content=b''):
         self.status_code = status
         self.body = body
         self.text = text
+        self.content = content
 
     def json(self):
         if isinstance(self.body, Exception):
@@ -155,6 +159,56 @@ class DatosClienteTests(unittest.TestCase):
         self.assert_error(self.padron('dni=12345678'), 502, 'ALFACORE_NO_AUTORIZADO')
         self.get.return_value = Response(500)
         self.assert_error(self.padron('dni=12345678'), 502, 'ERROR_ALFACORE')
+
+    # comprobante-pdf
+
+    def pdf(self, query, token=TOKEN):
+        return self.call(f'/api/alfago/v1/comprobante-pdf?{query}', token=token)
+
+    def test_pdf_lo_pide_a_alfacore_con_los_datos_de_la_sesion(self):
+        self.get.return_value = Response(200, content=PDF)
+        for query in ('tc=FC&idComprobante=000800030937A', 'tc=fc&idComprobante=%20000800030937a%20',
+                      'comprobante=FC/000800030937A'):
+            with self.subTest(query=query):
+                response = self.pdf(query + '&licenciaPrincipal=OTRA&nombreBase=OTRA')
+                self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+                self.assertEqual(response.data, PDF)
+                self.assertEqual(response.content_type, 'application/pdf')
+                self.assertEqual(response.headers['Content-Disposition'], 'inline; filename="FC-000800030937A.pdf"')
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                args, kwargs = self.get.call_args
+                self.assertEqual(args[0], 'https://alfacentral.ddns.net/api/comprobantes/pdf')
+                self.assertEqual(kwargs['params'], {'tc': 'FC', 'idComprobante': '000800030937A',
+                                                    'licenciaPrincipal': 'LIC-SECRETA', 'nombreBase': 'GENESIS'})
+                self.assertEqual(kwargs['headers'], {'Accept': 'application/pdf', 'X-Api-Key': KEY})
+                self.assertEqual(kwargs['timeout'], alfago_alfacore.PDF_TIMEOUT_SECONDS)
+        log = ''.join(base.state.logs)
+        self.assertNotIn('LIC-SECRETA', log)
+        self.assertNotIn(KEY, log)
+
+    def test_pdf_datos_invalidos(self):
+        for query in ('', 'tc=FC', 'idComprobante=0008', 'tc=FC&idComprobante=0008%27--',
+                      'tc=FACTURA&idComprobante=0008', 'comprobante=FC', 'comprobante=FC/00/01',
+                      'tc=FC&idComprobante=' + '1' * 21):
+            with self.subTest(query=query):
+                self.assert_error(self.pdf(query), 400, 'SOLICITUD_INVALIDA')
+        self.get.assert_not_called()
+
+    def test_pdf_errores(self):
+        self.assert_error(self.pdf('tc=FC&idComprobante=1', token=None), 401, 'NO_AUTORIZADO')
+        self.get.assert_not_called()
+        cases = [(Response(404), 404, 'COMPROBANTE_NO_ENCONTRADO'),
+                 (Response(400), 400, 'SOLICITUD_INVALIDA'),
+                 (Response(401), 502, 'ALFACORE_NO_AUTORIZADO'),
+                 (Response(500), 502, 'ERROR_ALFACORE'),
+                 (Response(200, content=b'<html>error</html>'), 502, 'ERROR_ALFACORE'),
+                 (Response(200, content=b''), 502, 'ERROR_ALFACORE')]
+        for result, status, code in cases:
+            with self.subTest(status=result.status_code, content=result.content[:10]):
+                self.get.return_value = result
+                self.assert_error(self.pdf('tc=FC&idComprobante=1'), status, code)
+        self.get.side_effect = requests.Timeout('https://x/?licenciaPrincipal=LIC-SECRETA')
+        self.assert_error(self.pdf('tc=FC&idComprobante=1'), 502, 'ERROR_ALFACORE')
 
 
 if __name__ == '__main__':
