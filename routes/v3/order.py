@@ -3,9 +3,10 @@ import json
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from flask import request
+from flask import jsonify, request
 from flask_classful import route
 
+from functions import order_date
 from functions.Log import Log
 from functions.general_customer import exec_customer_sql, get_customer_response
 from functions.responses import set_response
@@ -31,76 +32,6 @@ class ViewOrder(MasterView):
             return format(Decimal(text), "f")
         except (InvalidOperation, ValueError):
             return default
-
-    def _normalize_date_only(self, value) -> str:
-        if not value:
-            return datetime.now().strftime("%d/%m/%Y")
-
-        if isinstance(value, datetime):
-            return value.strftime("%d/%m/%Y")
-
-        s = str(value).strip()
-        for fmt in [
-            "%d/%m/%Y %H:%M:%S.%f",
-            "%d/%m/%Y %H:%M:%S",
-            "%d/%m/%Y %H:%M",
-            "%Y-%m-%d %H:%M:%S.%f",
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d %H:%M",
-            "%Y-%m-%dT%H:%M:%S.%f",
-            "%Y-%m-%dT%H:%M:%S",
-            "%Y%m%d%H%M%S",
-            "%Y%m%d",
-        ]:
-            try:
-                dt = datetime.strptime(s, fmt)
-                return dt.strftime("%d/%m/%Y")
-            except ValueError:
-                pass
-
-        for fmt in ["%d/%m/%Y", "%Y-%m-%d"]:
-            try:
-                dt = datetime.strptime(s, fmt)
-                return dt.strftime("%d/%m/%Y")
-            except ValueError:
-                pass
-
-        return datetime.now().strftime("%d/%m/%Y")
-
-    def _normalize_datetime(self, value) -> str:
-        if not value:
-            return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        if isinstance(value, datetime):
-            return value.strftime("%Y-%m-%d %H:%M:%S")
-
-        s = str(value).strip()
-        for fmt in [
-            "%d/%m/%Y %H:%M:%S.%f",
-            "%d/%m/%Y %H:%M:%S",
-            "%d/%m/%Y %H:%M",
-            "%Y-%m-%d %H:%M:%S.%f",
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d %H:%M",
-            "%Y-%m-%dT%H:%M:%S.%f",
-            "%Y-%m-%dT%H:%M:%S",
-            "%Y%m%d%H%M%S",
-            "%Y%m%d",
-        ]:
-            try:
-                dt = datetime.strptime(s, fmt)
-                return dt.strftime("%Y-%m-%d %H:%M:%S")
-            except ValueError:
-                pass
-
-        for fmt in ["%d/%m/%Y", "%Y-%m-%d"]:
-            try:
-                dt = datetime.strptime(s, fmt)
-                return dt.strftime("%Y-%m-%d 00:00:00")
-            except ValueError:
-                pass
-
-        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def _extract_order_marker_seed(self, order: dict, seller: str) -> str:
         transporte_nombre = (
@@ -317,11 +248,9 @@ class ViewOrder(MasterView):
                 RAISERROR (@pMensaje, 16, 1);
             END
 
+            -- Hora de carga en el celular (hora de Argentina), no la de sincronización.
             UPDATE V_MV_CPTE
-            SET FECHAHORA_GRABACION = CASE
-                    WHEN ISDATE('{safe_date_time}') = 1 THEN CONVERT(DATETIME, '{safe_date_time}', 121)
-                    ELSE GETDATE()
-                END,
+            SET FECHAHORA_GRABACION = CONVERT(DATETIME, '{safe_date_time}', 126),
                 TRANSPORTE_NOMBRE = '{safe_marker}'
             WHERE ID = @pIdCpte;
 
@@ -369,17 +298,14 @@ class ViewOrder(MasterView):
                 ISNULL(@IdComprobante, CAST(@pIdCpte AS NVARCHAR(50))),
                 0,
                 'UB',
-                ISNULL(@FechaGrabacion, GETDATE()),
+                CONVERT(DATETIME, '{safe_date_time}', 126),
                 LEFT(ISNULL(@Usuario, ''), 255),
                 LEFT('{safe_device_model}', 255),
                 'APP AlfaGo - Ubicacion actual',
                 '{safe_account}',
                 '{safe_action_lat}',
                 '{safe_action_lng}',
-                CASE
-                    WHEN ISDATE('{safe_date}') = 1 THEN CONVERT(DATETIME, '{safe_date}', 103)
-                    ELSE GETDATE()
-                END
+                CONVERT(DATETIME, '{safe_date}', 112)
             );
 
             {coords_sql}
@@ -434,6 +360,7 @@ class ViewOrder(MasterView):
         account = order.get("account", "")
         seller = order.get("seller", "")
         date = order.get("date", "")
+        created_at_local = order.get("createdAtLocal", "")
         tc = order.get("tc", "NP")
         external_id = order.get("externalId", "") or order.get("external_id", "") or order.get("id", "")
         marker_seed = self._extract_order_marker_seed(order, order.get("seller", ""))
@@ -448,6 +375,8 @@ class ViewOrder(MasterView):
             f"CUENTA: {account}",
             f"VENDEDOR: {seller}",
             f"FECHA_PEDIDO: {date}",
+            f"CREATED_AT_LOCAL: {created_at_local}",
+            f"TIMEZONE: {order.get('timezone', '')}",
             f"TC: {tc}",
             f"PEDIDO_INDEX: {index}",
             f"EXTERNAL_ID: {external_id}",
@@ -471,10 +400,37 @@ class ViewOrder(MasterView):
 
         inserted_count = 0
         duplicate_count = 0
+        synced_at = datetime.now(order_date.ARGENTINA)
+        results = []
 
+        # Fechas antes de grabar nada: un pedido con fecha invalida no deja el lote a medias.
+        created = []
         for index, order in enumerate(orders, start=1):
             if not isinstance(order, dict):
                 return set_response(None, 400, f"El pedido #{index} no tiene un formato JSON valido.")
+            try:
+                created.append(order_date.order_created_at(order, synced_at))
+            except order_date.InvalidOrderDate:
+                self._log_failed_order(index, order, "", "Fecha de creacion invalida.", stage="VALIDACION_FECHA")
+                external_id = order.get("externalId", "") or order.get("external_id", "") or order.get("id", "")
+                response = jsonify({
+                    "error": "FECHA_PEDIDO_INVALIDA",
+                    "code": "FECHA_PEDIDO_INVALIDA",
+                    "message": "La fecha de creación del pedido no es válida.",
+                    "status_code": 400,
+                    "data": None,
+                    "pedido": index,
+                    "externalId": str(external_id or ""),
+                })
+                response.status_code = 400
+                return response
+            if not order_date.is_argentina(order.get("timezone")):
+                self.log(
+                    f"Pedido #{index} con zona horaria {str(order.get('timezone'))[:50]}: "
+                    "se conserva la hora informada como hora de Argentina."
+                )
+
+        for index, order in enumerate(orders, start=1):
 
             account = order.get("account", "")
             if not str(account or "").strip() or str(account).strip().lower() == "none":
@@ -487,9 +443,11 @@ class ViewOrder(MasterView):
                 )
                 return set_response(None, 400, "El pedido no tiene cuenta de cliente. No se puede generar el comprobante.")
 
-            date_raw = order.get("date", datetime.now().strftime("%d/%m/%Y"))
-            date = self._normalize_date_only(date_raw)
-            date_time = self._normalize_datetime(date_raw)
+            created_at, _ = created[index - 1]
+            # FECHA queda sin hora, como siempre (los filtros por fecha la comparan con dias);
+            # la hora de carga va en FECHAHORA_GRABACION.
+            date = order_date.sql_date(created_at)
+            date_time = order_date.sql_datetime(created_at)
             seller = order.get("seller", "")
             lat = str(order.get("lat", "0") or "0")
             lng = str(order.get("lng", "0") or "0")
@@ -588,6 +546,15 @@ class ViewOrder(MasterView):
                 self.log(f"{result_message}\nSENTENCIA : {sql}")
                 return set_response(None, 404, result_message or "Ocurrio un error al grabar el pedido.")
 
+            external_id = order.get("externalId", "") or order.get("external_id", "") or order.get("id", "")
+            results.append({
+                "externalId": str(external_id or ""),
+                "idCpte": result_id_invoice,
+                "duplicado": is_duplicate,
+                "fecha": order_date.display(created_at),
+                "syncedAt": order_date.display(synced_at),
+            })
+
             if is_duplicate:
                 duplicate_count += 1
                 self.log(
@@ -605,7 +572,7 @@ class ViewOrder(MasterView):
         else:
             message = "Pedidos grabados correctamente."
 
-        return set_response([], 200, message)
+        return set_response(results, 200, message)
 
     @route("/detail/<string:tc>/<string:invoice>", methods=["GET"])
     def get_detail_order(self, tc: str, invoice: str):

@@ -460,7 +460,9 @@ def normalize_response(response):
             415: 'SOLICITUD_INVALIDA',
         }.get(status, 'ERROR_OPERACION'))
 
-    body['error'] = True
+    # Si el endpoint ya informa el código en "error" (FECHA_PEDIDO_INVALIDA), se conserva.
+    if not isinstance(body['error'], str):
+        body['error'] = True
     body['message'] = str(body.get('message') or 'No se pudo completar la operación.')
     body.pop('detail', None)
     response.set_data(json.dumps(body, ensure_ascii=False))

@@ -348,7 +348,8 @@ class AlfaGoTests(unittest.TestCase):
 
     def test_pedido_v3_usa_vendedor_y_nombre_de_la_base(self):
         response = self.post('/api/v3/order/', [{
-            'account': '1', 'externalId': 'x1', 'sellerName': 'FALSO', 'obs': "O'Brien", 'items': []}])
+            'account': '1', 'externalId': 'x1', 'sellerName': 'FALSO', 'obs': "O'Brien", 'items': [],
+            'createdAtLocal': '03/12/2026 10:42'}])
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         sql = '\n'.join(state.customer_sql)
         self.assertIn('Ana Vendedora', sql)
