@@ -109,7 +109,7 @@ class LoginTests(unittest.TestCase):
         self.fake = Fake()
         connection = Connection(self.fake)
         for name, value in (('central_connection', lambda: connection),
-                            ('connect_customer', lambda session: connection)):
+                            ('connect_customer', lambda session, **kw: connection)):
             patcher = mock.patch.object(alfago_login, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -250,6 +250,18 @@ class LoginTests(unittest.TestCase):
         with mock.patch.object(alfago_login, 'central_connection', side_effect=RuntimeError('clave-secreta')):
             self.assert_error(self.login(), 503, 'SERVICIO_NO_DISPONIBLE')
         self.assertNotIn('clave-secreta', ''.join(base.state.logs))
+
+    def test_servidor_de_la_base_caido(self):
+        # Caso real: la base 190 apunta a un SQL Server apagado (08001).
+        error = RuntimeError('08001', '[08001] ... pwd=clave-secreta')
+        with mock.patch.object(alfago_login, 'connect_customer', side_effect=error):
+            body = self.assert_error(self.login(idBase=106), 503, 'BASE_NO_DISPONIBLE')
+            self.assertIn('servidor de esta base', body['message'])
+            self.assert_error(self.system(), 503, 'BASE_NO_DISPONIBLE')
+        self.assertEqual(self.fake.inserted, [])
+        log = ''.join(base.state.logs)
+        self.assertIn('idBase=106 servidor=srv db=db106 RuntimeError 08001', log)
+        self.assertNotIn('clave-secreta', log)
 
     def test_limite_de_intentos(self):
         with mock.patch.object(alfago_login, 'MAX_LOGIN_FAILURES', 3):

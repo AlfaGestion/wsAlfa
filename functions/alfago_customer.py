@@ -8,7 +8,7 @@ import re
 from configs.customer_connection import connect_customer
 from functions.alfago_login import LoginError
 from functions.alfago_session import (
-    AlfaGoError, _check_rate_limit, _client_ip, _register_failure, authenticate_token)
+    AlfaGoError, _check_rate_limit, _client_ip, _register_failure, authenticate_token, open_customer)
 from functions.Log import Log
 
 # Codigos de cliente: igual que sp_web_altaCliente (11201 + 4 digitos, desde 112010001).
@@ -128,7 +128,7 @@ def _log(session: dict, message: str, level: str = 'INFO'):
 def next_code(authorization: str) -> dict:
     session = _authenticate(authorization)
     try:
-        connection = connect_customer(session)
+        connection = open_customer(session, connect_customer)
         try:
             code = _next_code(connection.cursor())
         finally:
@@ -208,11 +208,7 @@ def create(body, authorization: str) -> dict:
     code = data['codigo']
     seller = session['seller_id'] or ''
 
-    try:
-        connection = connect_customer(session)
-    except Exception as exc:
-        _log(session, f'create-cliente codigo={code} ERROR conexion {type(exc).__name__}', 'ERROR')
-        raise _error(500, 'ERROR_CREAR_CLIENTE', 'No se pudo crear el cliente.') from None
+    connection = open_customer(session, connect_customer)
 
     try:
         cursor = connection.cursor()

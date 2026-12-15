@@ -13,7 +13,7 @@ import time
 from configs.customer_connection import connect_customer
 from functions.alfago_session import (
     SYSTEM_CODE, AlfaGoError, _client_ip, _run, _same, authenticate_token,
-    central_connection, find_seller, has_session_seller_column, hash_token)
+    central_connection, find_seller, has_session_seller_column, hash_token, open_customer)
 from functions.general_customer import decrypt_password
 
 SESSION_DAYS = 30
@@ -282,8 +282,9 @@ def _select_base(cursor, user, id_base):
 
 
 def _open_base(base):
-    return connect_customer({'dbserver': base.dbserver, 'dbname': base.dbname,
-                             'dbuser': base.dbuser or '', 'dbpassword': base.dbpassword or ''})
+    return open_customer({'dbserver': base.dbserver, 'dbname': base.dbname,
+                          'dbuser': base.dbuser or '', 'dbpassword': base.dbpassword or ''},
+                         connect_customer, base.IdBase)
 
 
 def _seller_json(seller):
@@ -425,7 +426,7 @@ def login_seller(body: dict, authorization: str = '') -> dict:
             raise LoginError(401, 'SESION_INVALIDA', 'La sesión no corresponde a la base o al usuario indicado.')
 
         def check_seller():
-            connection = connect_customer(session)
+            connection = open_customer(session, connect_customer)
             try:
                 return connection.cursor().execute(_SELLER_PASSWORD_SQL, seller_id).fetchone()
             finally:

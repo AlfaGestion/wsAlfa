@@ -233,7 +233,17 @@ class AlfaGoTests(unittest.TestCase):
 
     def test_caida_de_la_base_del_cliente(self):
         state.customer_error = True
-        self.assert_error(self.call(), 503, 'SERVICIO_NO_DISPONIBLE')
+        self.assert_error(self.call(), 503, 'BASE_NO_DISPONIBLE')
+        log = ''.join(state.logs)
+        # Se registra qué base y servidor fallaron, sin la contraseña ni el mensaje del driver.
+        self.assertIn('idBase=42 servidor=srv db=alfagodb', log)
+        self.assertNotIn('clave-secreta', log)
+
+    def test_conecta_a_la_base_del_cliente_con_timeout(self):
+        with mock.patch('pyodbc.connect', wraps=connect) as spy:
+            self.assertEqual(self.call().status_code, 200)
+        # La primera es la de la validación de Alfa GO; después el endpoint abre la suya (get_conn).
+        self.assertEqual(spy.call_args_list[0].kwargs, {'timeout': alfago_session.CUSTOMER_CONNECT_TIMEOUT})
 
     # Cliente, base y usuario
 

@@ -179,6 +179,31 @@ def _run(stage: str, action):
         raise _unavailable() from None
 
 
+# Segundos de espera del login de SQL Server (el driver usa 15 por defecto). No acorta
+# el caso de un servidor apagado: ahí Windows reintenta TCP y tarda ~21 s igual.
+CUSTOMER_CONNECT_TIMEOUT = 10
+
+
+def open_customer(session: dict, connect=connect_customer, id_base=None):
+    """Conexion a la base del cliente. Si no conecta, 503 BASE_NO_DISPONIBLE.
+
+    connect se recibe para usar el connect_customer de cada modulo. Se registra la base,
+    el servidor y el SQLSTATE; nunca el usuario ni la contraseña de la conexion.
+    """
+    try:
+        return connect(session, timeout=CUSTOMER_CONNECT_TIMEOUT)
+    except Exception as exc:
+        state = exc.args[0] if exc.args else ''
+        state = state if isinstance(state, str) and re.match(r'^[0-9A-Z]{5}$', state) else ''
+        base = id_base if id_base is not None else session.get('id_base', '')
+        Log.create(f"Alfa GO: no se pudo conectar a la base idBase={base} "
+                   f"servidor={session.get('dbserver', '')} db={session.get('dbname', '')} "
+                   f"{type(exc).__name__} {state}", 'ALFAGO', 'ERROR')
+        raise AlfaGoError(503, 'BASE_NO_DISPONIBLE',
+                          'No se puede conectar con el servidor de esta base. Puede estar apagado '
+                          'o sin conexión. Intentá de nuevo en unos minutos o avisá al administrador.') from None
+
+
 def _same(left, right) -> bool:
     return str(left or '').strip().upper() == str(right or '').strip().upper()
 
@@ -266,7 +291,7 @@ def find_seller(cursor, seller_id: str):
 
 def _load_user(session: dict):
     def query():
-        connection = connect_customer(session)
+        connection = open_customer(session)
         try:
             cursor = connection.cursor()
             user = cursor.execute(_USER_SQL, SYSTEM_CODE, session['username']).fetchone()

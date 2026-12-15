@@ -143,7 +143,7 @@ class CustomerTests(unittest.TestCase):
             return dict(self.session)
 
         for name, value in (('authenticate_token', authenticate),
-                            ('connect_customer', lambda s: Connection(self.db))):
+                            ('connect_customer', lambda s, **kw: Connection(self.db))):
             patcher = mock.patch.object(alfago_customer, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -316,9 +316,11 @@ class CustomerTests(unittest.TestCase):
         self.assert_error(self.create(), 500, 'ERROR_CREAR_CLIENTE')
         self.assertEqual(self.db.connections[-1].commits, 0)
         self.assertNotIn('clave-secreta', ''.join(base.state.logs))
+        # Si no conecta a la base del cliente, el error dice eso y no "error interno".
         with mock.patch.object(alfago_customer, 'connect_customer', side_effect=RuntimeError('clave-secreta')):
-            self.assert_error(self.create(), 500, 'ERROR_CREAR_CLIENTE')
-            self.assert_error(self.next_code(), 500, 'ERROR_OBTENER_CODIGO')
+            self.assert_error(self.create(), 503, 'BASE_NO_DISPONIBLE')
+            self.assert_error(self.next_code(), 503, 'BASE_NO_DISPONIBLE')
+        self.assertNotIn('clave-secreta', ''.join(base.state.logs))
 
 
 if __name__ == '__main__':

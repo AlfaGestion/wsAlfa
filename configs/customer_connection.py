@@ -4,12 +4,15 @@ from rich import print
 from config import DB_VERSION
 from functions.Log import Log
 
-def connect_customer(session: dict):
+def connect_customer(session: dict, timeout: int | None = None):
     """
-    Abre la conexion a la base de datos indicada en la sesion
+    Abre la conexion a la base de datos indicada en la sesion.
+    timeout: segundos de espera para conectar (sin informarlo, el del driver).
     """
+    kwargs = {'timeout': timeout} if timeout else {}
     return pyodbc.connect('Driver={SQL Server Native Client '+DB_VERSION+'};Server=' +
-                          session['dbserver']+';Database='+session['dbname']+';uid='+session['dbuser']+';pwd='+session['dbpassword']+';MARS_Connection=Yes')
+                          session['dbserver']+';Database='+session['dbname']+';uid='+session['dbuser']+';pwd='+session['dbpassword']+';MARS_Connection=Yes',
+                          **kwargs)
 
 
 def get_conn(token: str):

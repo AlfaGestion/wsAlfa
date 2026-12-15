@@ -180,7 +180,10 @@ comprobantes ni la caja: se comparten dentro de la base, como con JWT.
 | 405 | `METODO_NO_PERMITIDO` |
 | 429 | `DEMASIADOS_INTENTOS` |
 | 500 | `ERROR_OPERACION` |
-| 503 | `SERVICIO_NO_DISPONIBLE` (conviene reintentar sin cerrar la sesión) |
+| 503 | `SERVICIO_NO_DISPONIBLE` (conviene reintentar sin cerrar la sesión), `BASE_NO_DISPONIBLE` (no conecta con el SQL Server de la base: apagado, sin VPN o sin servicio) |
+
+`BASE_NO_DISPONIBLE` sale del login, `login-vendedor`, cada pedido v2/v3 y el alta de clientes.
+El log `LOG_ALFAGO_<fecha>.log` registra idBase, servidor, base y SQLSTATE (`08001` = el servidor no responde).
 
 - `MasterView` responde siempre HTTP 200 y pone el error en el JSON. Eso se mantiene con
   JWT; con Alfa GO se envía el código HTTP real.
